@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <numeric>
 #include <random>
 #include <utility>
@@ -367,6 +368,15 @@ void detect_keypoints(
             out_kps.push_back(kp);
         }
     }
+
+    // Canonical deterministic ordering across V0 and GPU V1..V4 (D4):
+    // (level asc, score desc, y asc, x asc)
+    std::sort(out_kps.begin(), out_kps.end(), [](const Keypoint& a, const Keypoint& b) {
+        if (a.level != b.level) return a.level < b.level;
+        if (a.score != b.score) return a.score > b.score;
+        if (a.y != b.y) return a.y < b.y;
+        return a.x < b.x;
+    });
 }
 
 // ============================================================================
@@ -788,16 +798,14 @@ void refine_homography_lm(
     H[8] = 1.0;
 }
 
-}  // namespace
-
-// Exposed publicly for standalone Stage-5 verification
-bool estimate_homography_ransac_cpu(
+bool estimate_homography_ransac_cpu_impl(
     const std::vector<float>& ax, const std::vector<float>& ay,
     const std::vector<float>& bx, const std::vector<float>& by,
     int iterations, float reproj_thresh, uint32_t seed,
-    double out_H[9], int& out_inliers) {
+    double out_H[9], int& out_inliers, double* out_refine_ms) {
     const int n = static_cast<int>(ax.size());
     out_inliers = 0;
+    if (out_refine_ms) *out_refine_ms = 0.0;
     if (n < 4) return false;
 
     const double thresh2 = static_cast<double>(reproj_thresh) * reproj_thresh;
@@ -854,6 +862,27 @@ bool estimate_homography_ransac_cpu(
 
     // Collect final consensus inliers, recompute Normalized DLT over all inliers,
     // and polish with Levenberg-Marquardt.
+    return refine_homography_inliers_cpu(
+        ax, ay, bx, by, best_H, reproj_thresh, best_count,
+        out_H, out_inliers, out_refine_ms);
+}
+
+}  // namespace
+
+// Shared Stage-5 CPU refinement tail (D5) used by both V0 and GPU V1..V4
+bool refine_homography_inliers_cpu(
+    const std::vector<float>& ax, const std::vector<float>& ay,
+    const std::vector<float>& bx, const std::vector<float>& by,
+    const double best_H[9], float reproj_thresh, int best_count,
+    double out_H[9], int& out_inliers, double* out_refine_ms) {
+    const int n = static_cast<int>(ax.size());
+    out_inliers = 0;
+    if (out_refine_ms) *out_refine_ms = 0.0;
+    if (n < 4 || best_count < 4) return false;
+
+    const double thresh2 = static_cast<double>(reproj_thresh) * reproj_thresh;
+
+    auto t_ref_s = Clock::now();
     std::vector<int> inliers;
     inliers.reserve(static_cast<size_t>(best_count));
     for (int j = 0; j < n; ++j) {
@@ -870,10 +899,11 @@ bool estimate_homography_ransac_cpu(
     }
 
     double refined_H[9];
+    bool accepted_refined = false;
+    int ref_count = 0;
     if (solve_homography_dlt_all(ax, ay, bx, by, inliers, refined_H)) {
         refine_homography_lm(ax, ay, bx, by, inliers, refined_H);
         // Verify refined H keeps at least as many inliers
-        int ref_count = 0;
         for (int j = 0; j < n; ++j) {
             double w = refined_H[6] * bx[j] + refined_H[7] * by[j] + refined_H[8];
             if (w <= 1e-6) continue;
@@ -885,15 +915,33 @@ bool estimate_homography_ransac_cpu(
             if (dx * dx + dy * dy < thresh2) ++ref_count;
         }
         if (ref_count >= best_count - 2) {
-            std::copy(refined_H, refined_H + 9, out_H);
-            out_inliers = ref_count;
-            return true;
+            accepted_refined = true;
         }
+    }
+    auto t_ref_e = Clock::now();
+    if (out_refine_ms) *out_refine_ms = elapsed_ms(t_ref_s, t_ref_e);
+
+    if (accepted_refined) {
+        std::copy(refined_H, refined_H + 9, out_H);
+        out_inliers = ref_count;
+        return true;
     }
 
     std::copy(best_H, best_H + 9, out_H);
     out_inliers = best_count;
     return true;
+}
+
+}  // namespace
+
+// Exposed publicly for standalone Stage-5 verification
+bool estimate_homography_ransac_cpu(
+    const std::vector<float>& ax, const std::vector<float>& ay,
+    const std::vector<float>& bx, const std::vector<float>& by,
+    int iterations, float reproj_thresh, uint32_t seed,
+    double out_H[9], int& out_inliers) {
+    return estimate_homography_ransac_cpu_impl(
+        ax, ay, bx, by, iterations, reproj_thresh, seed, out_H, out_inliers, nullptr);
 }
 
 namespace {
@@ -1069,42 +1117,45 @@ bool warp_and_blend(
 
 }  // namespace
 
-StitchResult run_v0(const ImageRGB& img_a, const ImageRGB& img_b, const StitchConfig& cfg) {
-    StitchResult res;
-    auto t_start = Clock::now();
+void front_v0(const ImageRGB& img, const StitchConfig& cfg,
+              FeatureSet& out, StageTimings& t) {
+    out.width = img.width;
+    out.height = img.height;
+    out.kps.clear();
+    out.descs.clear();
 
     // Stage 1: Preprocessing (Grayscale + Gaussian Pyramid)
     auto t1_s = Clock::now();
-    std::vector<PyramidLevel> pyr_a, pyr_b;
-    build_pyramid(img_a, cfg, pyr_a);
-    build_pyramid(img_b, cfg, pyr_b);
+    std::vector<PyramidLevel> pyr;
+    build_pyramid(img, cfg, pyr);
     auto t1_e = Clock::now();
-    res.timings.stage1_preproc_ms = elapsed_ms(t1_s, t1_e);
+    t.stage1_preproc_ms += elapsed_ms(t1_s, t1_e);
 
-    // Stage 2: Keypoint detection (FAST-9 + Harris + 3x3 NMS + Grid Top-K + Orientation)
+    // Stage 2: Keypoint detection (FAST-9 + Harris + 3x3 NMS + Grid Top-K + Orientation + Canonical Sort)
     auto t2_s = Clock::now();
-    std::vector<Keypoint> kps_a, kps_b;
-    detect_keypoints(pyr_a, cfg, kps_a);
-    detect_keypoints(pyr_b, cfg, kps_b);
+    detect_keypoints(pyr, cfg, out.kps);
     auto t2_e = Clock::now();
-    res.timings.stage2_detect_ms = elapsed_ms(t2_s, t2_e);
-    res.kp_a = static_cast<int>(kps_a.size());
-    res.kp_b = static_cast<int>(kps_b.size());
+    t.stage2_detect_ms += elapsed_ms(t2_s, t2_e);
 
     // Stage 3: Description (256-bit Rotated BRIEF)
     auto t3_s = Clock::now();
     int8_t pattern[256][4];
     get_brief_pattern(pattern);
-    std::vector<Descriptor256> desc_a, desc_b;
-    compute_descriptors(pyr_a, kps_a, pattern, desc_a);
-    compute_descriptors(pyr_b, kps_b, pattern, desc_b);
+    compute_descriptors(pyr, out.kps, pattern, out.descs);
     auto t3_e = Clock::now();
-    res.timings.stage3_describe_ms = elapsed_ms(t3_s, t3_e);
+    t.stage3_describe_ms += elapsed_ms(t3_s, t3_e);
+}
+
+void back_v0(const ImageRGB& img_a, const ImageRGB& img_b,
+             const FeatureSet& fa, const FeatureSet& fb,
+             const StitchConfig& cfg, StitchResult& res) {
+    res.kp_a = static_cast<int>(fa.kps.size());
+    res.kp_b = static_cast<int>(fb.kps.size());
 
     // Stage 4: Matching (Brute-Force Hamming + Lowe's Ratio Test)
     auto t4_s = Clock::now();
     std::vector<Match> matches;
-    match_descriptors(desc_a, desc_b, cfg, matches);
+    match_descriptors(fa.descs, fb.descs, cfg, matches);
     auto t4_e = Clock::now();
     res.timings.stage4_match_ms = elapsed_ms(t4_s, t4_e);
     res.good_matches = static_cast<int>(matches.size());
@@ -1114,17 +1165,19 @@ StitchResult run_v0(const ImageRGB& img_a, const ImageRGB& img_b, const StitchCo
     std::vector<float> ax(matches.size()), ay(matches.size());
     std::vector<float> bx(matches.size()), by(matches.size());
     for (size_t i = 0; i < matches.size(); ++i) {
-        const Keypoint& ka = kps_a[matches[i].idx_a];
-        const Keypoint& kb = kps_b[matches[i].idx_b];
+        const Keypoint& ka = fa.kps[matches[i].idx_a];
+        const Keypoint& kb = fb.kps[matches[i].idx_b];
         ax[i] = ka.x; ay[i] = ka.y;
         bx[i] = kb.x; by[i] = kb.y;
     }
     float scaled_thresh = cfg.base_ransac_thresh * (static_cast<float>(img_a.width) / 1280.0f);
-    bool h_ok = estimate_homography_ransac_cpu(
+    double refine_ms = 0.0;
+    bool h_ok = estimate_homography_ransac_cpu_impl(
         ax, ay, bx, by, cfg.ransac_iterations, scaled_thresh, cfg.ransac_seed,
-        res.H, res.inliers);
+        res.H, res.inliers, &refine_ms);
     auto t5_e = Clock::now();
     res.timings.stage5_homography_ms = elapsed_ms(t5_s, t5_e);
+    res.timings.stage5_cpu_refine_ms = refine_ms;
 
     // Stage 6: Warping and blending
     auto t6_s = Clock::now();
@@ -1133,7 +1186,7 @@ StitchResult run_v0(const ImageRGB& img_a, const ImageRGB& img_b, const StitchCo
         warp_ok = warp_and_blend(img_a, img_b, res.H, cfg.enable_gain_comp, res.panorama);
     }
     if (!warp_ok) {
-        // Fallback side-by-side failure canvas so pipeline completes safely
+        // Fallback safe canvas so pipeline completes cleanly without OOM
         res.panorama = img_a;
         res.success = false;
         res.message = h_ok ? "Degenerate homography or canvas out of bounds" : "Insufficient inliers for homography";
@@ -1143,14 +1196,95 @@ StitchResult run_v0(const ImageRGB& img_a, const ImageRGB& img_b, const StitchCo
     }
     auto t6_e = Clock::now();
     res.timings.stage6_warp_blend_ms = elapsed_ms(t6_s, t6_e);
+}
 
+StitchResult run_v0(const ImageRGB& img_a, const ImageRGB& img_b, const StitchConfig& cfg) {
+    StitchResult res;
+    auto t_start = Clock::now();
+
+    FeatureSet fa, fb;
+    front_v0(img_a, cfg, fa, res.timings);
+    front_v0(img_b, cfg, fb, res.timings);
+    back_v0(img_a, img_b, fa, fb, cfg, res);
+
+    auto t_end = Clock::now();
     res.timings.h2d_transfer_ms = 0.0;
     res.timings.d2h_transfer_ms = 0.0;
+    res.timings.total_kernel_ms = 0.0;
     res.timings.total_compute_ms =
         res.timings.stage1_preproc_ms + res.timings.stage2_detect_ms +
         res.timings.stage3_describe_ms + res.timings.stage4_match_ms +
         res.timings.stage5_homography_ms + res.timings.stage6_warp_blend_ms;
-    res.timings.end_to_end_ms = elapsed_ms(t_start, t6_e);
+    res.timings.end_to_end_ms = elapsed_ms(t_start, t_end);
     return res;
+}
+
+bool save_feature_set(const std::string& path, const FeatureSet& fs) {
+    std::ofstream ofs(path.c_str(), std::ios::binary);
+    if (!ofs) return false;
+
+    const char magic[4] = {'F', 'E', 'A', 'T'};
+    const int32_t n = static_cast<int32_t>(fs.kps.size());
+    const int32_t w = static_cast<int32_t>(fs.width);
+    const int32_t h = static_cast<int32_t>(fs.height);
+    if (static_cast<size_t>(n) != fs.descs.size()) return false;
+
+    ofs.write(magic, 4);
+    ofs.write(reinterpret_cast<const char*>(&n), sizeof(int32_t));
+    ofs.write(reinterpret_cast<const char*>(&w), sizeof(int32_t));
+    ofs.write(reinterpret_cast<const char*>(&h), sizeof(int32_t));
+
+    for (int32_t i = 0; i < n; ++i) {
+        const Keypoint& kp = fs.kps[static_cast<size_t>(i)];
+        float vals[6] = {kp.x, kp.y, kp.lx, kp.ly, kp.score, kp.angle};
+        int32_t lvl = static_cast<int32_t>(kp.level);
+        ofs.write(reinterpret_cast<const char*>(vals), sizeof(vals));
+        ofs.write(reinterpret_cast<const char*>(&lvl), sizeof(int32_t));
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        ofs.write(reinterpret_cast<const char*>(fs.descs[static_cast<size_t>(i)].words),
+                  8 * sizeof(uint32_t));
+    }
+    return ofs.good();
+}
+
+bool load_feature_set(const std::string& path, FeatureSet& fs) {
+    std::ifstream ifs(path.c_str(), std::ios::binary);
+    if (!ifs) return false;
+
+    char magic[4] = {0, 0, 0, 0};
+    int32_t n = 0, w = 0, h = 0;
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char*>(&n), sizeof(int32_t));
+    ifs.read(reinterpret_cast<char*>(&w), sizeof(int32_t));
+    ifs.read(reinterpret_cast<char*>(&h), sizeof(int32_t));
+    if (!ifs || std::memcmp(magic, "FEAT", 4) != 0 || n < 0 || w < 0 || h < 0) {
+        return false;
+    }
+
+    fs.width = static_cast<int>(w);
+    fs.height = static_cast<int>(h);
+    fs.kps.resize(static_cast<size_t>(n));
+    fs.descs.resize(static_cast<size_t>(n));
+
+    for (int32_t i = 0; i < n; ++i) {
+        float vals[6] = {0};
+        int32_t lvl = 0;
+        ifs.read(reinterpret_cast<char*>(vals), sizeof(vals));
+        ifs.read(reinterpret_cast<char*>(&lvl), sizeof(int32_t));
+        Keypoint& kp = fs.kps[static_cast<size_t>(i)];
+        kp.x = vals[0];
+        kp.y = vals[1];
+        kp.lx = vals[2];
+        kp.ly = vals[3];
+        kp.score = vals[4];
+        kp.angle = vals[5];
+        kp.level = static_cast<int>(lvl);
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        ifs.read(reinterpret_cast<char*>(fs.descs[static_cast<size_t>(i)].words),
+                 8 * sizeof(uint32_t));
+    }
+    return ifs.good();
 }
 

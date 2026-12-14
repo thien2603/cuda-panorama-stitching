@@ -12,10 +12,12 @@
 #ifndef STITCH_COMMON_H
 #define STITCH_COMMON_H
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,55 @@ struct Match {
     int dist = 256;
 };
 
+// Output of Stages 1-3 for ONE image on host (used for V0, dumping, and verification).
+// Always sorted canonically by (level asc, score desc, y asc, x asc) per D4.
+struct FeatureSet {
+    int width = 0;
+    int height = 0;
+    std::vector<Keypoint>      kps;
+    std::vector<Descriptor256> descs;  // descs[i] corresponds to kps[i]
+
+    bool empty() const { return kps.empty(); }
+    size_t size() const { return kps.size(); }
+};
+
+// Same feature set stored on GPU in Structure-of-Arrays (SoA) layout for coalesced access.
+struct DeviceFeatures {
+    int n = 0;
+    int width = 0;
+    int height = 0;
+    float*    x     = nullptr;  // base-image x coords
+    float*    y     = nullptr;  // base-image y coords
+    float*    score = nullptr;  // Harris corner score
+    float*    angle = nullptr;  // orientation in radians
+    int*      level = nullptr;  // pyramid level index
+    uint32_t* desc  = nullptr;  // n * 8 uint32_t words
+};
+
+// Canonical deterministic ordering of (kps, descs) shared across V0 and GPU V1..V4 (D4).
+inline void sort_feature_set(FeatureSet& fs) {
+    const size_t n = fs.kps.size();
+    if (n <= 1 || fs.descs.size() != n) return;
+    std::vector<size_t> perm(n);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+        const Keypoint& ka = fs.kps[a];
+        const Keypoint& kb = fs.kps[b];
+        if (ka.level != kb.level) return ka.level < kb.level;
+        if (ka.score != kb.score) return ka.score > kb.score;
+        if (ka.y != kb.y) return ka.y < kb.y;
+        return ka.x < kb.x;
+    });
+    std::vector<Keypoint> sorted_kps(n);
+    std::vector<Descriptor256> sorted_descs(n);
+    for (size_t i = 0; i < n; ++i) {
+        sorted_kps[i] = fs.kps[perm[i]];
+        sorted_descs[i] = fs.descs[perm[i]];
+    }
+    fs.kps.swap(sorted_kps);
+    fs.descs.swap(sorted_descs);
+}
+
 struct StitchConfig {
     int num_levels = 6;
     float scale_factor = 1.2f;
@@ -71,9 +122,11 @@ struct StageTimings {
     double stage3_describe_ms = 0.0;
     double stage4_match_ms = 0.0;
     double stage5_homography_ms = 0.0;
+    double stage5_cpu_refine_ms = 0.0;  // CPU DLT+LM tail inside Stage 5 (trade-off analysis)
     double stage6_warp_blend_ms = 0.0;
     double h2d_transfer_ms = 0.0;
     double d2h_transfer_ms = 0.0;
+    double total_kernel_ms = 0.0;       // GPU kernel-only time (0.0 for V0 CPU)
     double total_compute_ms = 0.0;
     double end_to_end_ms = 0.0;
 };
