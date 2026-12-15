@@ -101,7 +101,6 @@ bool save_image_rgb(const std::string& path, const ImageRGB& img) {
     return true;
 }
 
-int run_unit_test_ransac() {
 int run_unit_test_ransac(int ver) {
     // Independent Stage-5 verification using synthetic 2D correspondences with
     // Gaussian noise (sigma = 0.5 px) and 30% gross outliers.
@@ -139,8 +138,6 @@ int run_unit_test_ransac(int ver) {
 
     double H_est[9];
     int est_inliers = 0;
-    bool ok = estimate_homography_ransac_cpu(
-        ax, ay, bx, by, 2000, 3.0f, 42u, H_est, est_inliers);
     bool ok = false;
     double k_ms = 0.0, h2d_ms = 0.0, d2h_ms = 0.0, ref_ms = 0.0;
     if (ver == 0) {
@@ -156,7 +153,6 @@ int run_unit_test_ransac(int ver) {
                 &k_ms, &h2d_ms, &d2h_ms, &ref_ms);
     }
     if (!ok) {
-        std::fprintf(stderr, "RANSAC unit test FAILED to estimate H\n");
         std::fprintf(stderr, "RANSAC V%d unit test FAILED to estimate H\n", ver);
         return 1;
     }
@@ -171,8 +167,6 @@ int run_unit_test_ransac(int ver) {
         sum_err += d;
         max_err = std::max(max_err, d);
     }
-    std::printf("STAGE5_UNIT_TEST: inliers=%d/%d mean_corner_err=%.4f px max_corner_err=%.4f px\n",
-                est_inliers, n_inliers, sum_err / 4.0, max_err);
     if (ver == 0) {
         std::printf("STAGE5_UNIT_TEST: inliers=%d/%d mean_corner_err=%.4f px max_corner_err=%.4f px\n",
                     est_inliers, n_inliers, sum_err / 4.0, max_err);
@@ -279,7 +273,6 @@ void print_usage(const char* prog) {
         "Usage:\n"
         "  %s <left_image> <right_image> <output_image> --version <0|1|...> "
         "[--front <0|1|...>] [--runs N] [--save-h path] [--dump-features prefix] [--no-gain]\n"
-        "  %s --unit-test-ransac\n",
         "  %s --unit-test-ransac [--version <0|1|...>]\n",
         prog, prog);
 }
@@ -287,10 +280,6 @@ void print_usage(const char* prog) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::string(argv[1]) == "--unit-test-ransac") {
-        return run_unit_test_ransac();
-    }
-
     bool unit_test_ransac = false;
     std::vector<std::string> pos;
     int version = 0;
@@ -302,7 +291,6 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--version" && i + 1 < argc) {
         if (arg == "--unit-test-ransac") {
             unit_test_ransac = true;
         } else if (arg == "--version" && i + 1 < argc) {

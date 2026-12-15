@@ -932,8 +932,6 @@ bool refine_homography_inliers_cpu(
     return true;
 }
 
-}  // namespace
-
 // Exposed publicly for standalone Stage-5 verification
 bool estimate_homography_ransac_cpu(
     const std::vector<float>& ax, const std::vector<float>& ay,
