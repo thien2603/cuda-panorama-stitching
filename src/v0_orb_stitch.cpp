@@ -59,19 +59,20 @@ void rgb_to_gray(const ImageRGB& src, std::vector<uint8_t>& gray) {
     gray.resize(static_cast<size_t>(n));
     const uint8_t* p = src.data.data();
     for (int i = 0; i < n; ++i) {
-        int r = p[3 * i + 0];
-        int g = p[3 * i + 1];
-        int b = p[3 * i + 2];
-        gray[i] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
+        // ITU-R BT.601 luma formula [R1]: Y = 0.299 R + 0.587 G + 0.114 B
+        const float r = static_cast<float>(p[3 * i + 0]);
+        const float g = static_cast<float>(p[3 * i + 1]);
+        const float b = static_cast<float>(p[3 * i + 2]);
+        const int y = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b + 0.5f);
+        gray[i] = static_cast<uint8_t>(clamp_val(y, 0, 255));
     }
 }
 
 void gaussian_blur_7x7_separable(
     const uint8_t* src, uint8_t* dst, int w, int h, std::vector<float>& tmp) {
-    // 7-tap Gaussian weights for sigma = 1.6 (normalized sum = 1.0)
-    static const float k[7] = {
-        0.032946f, 0.097782f, 0.196550f, 0.245444f, 0.196550f, 0.097782f, 0.032946f
-    };
+    // Compute 1D Gaussian weights directly from G(t) = exp(-t^2 / (2*sigma^2)) [R3]
+    float k[2 * GAUSSIAN_RADIUS + 1];
+    compute_gaussian_kernel_1d(GAUSSIAN_SIGMA, GAUSSIAN_RADIUS, k);
     tmp.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
 
     // Horizontal pass
@@ -80,9 +81,9 @@ void gaussian_blur_7x7_separable(
         float* out_row = tmp.data() + y * w;
         for (int x = 0; x < w; ++x) {
             float acc = 0.0f;
-            for (int t = -3; t <= 3; ++t) {
+            for (int t = -GAUSSIAN_RADIUS; t <= GAUSSIAN_RADIUS; ++t) {
                 int xx = clamp_val(x + t, 0, w - 1);
-                acc += k[t + 3] * static_cast<float>(row[xx]);
+                acc += k[t + GAUSSIAN_RADIUS] * static_cast<float>(row[xx]);
             }
             out_row[x] = acc;
         }
@@ -93,9 +94,9 @@ void gaussian_blur_7x7_separable(
         uint8_t* out_row = dst + y * w;
         for (int x = 0; x < w; ++x) {
             float acc = 0.0f;
-            for (int t = -3; t <= 3; ++t) {
+            for (int t = -GAUSSIAN_RADIUS; t <= GAUSSIAN_RADIUS; ++t) {
                 int yy = clamp_val(y + t, 0, h - 1);
-                acc += k[t + 3] * tmp[yy * w + x];
+                acc += k[t + GAUSSIAN_RADIUS] * tmp[yy * w + x];
             }
             int iv = static_cast<int>(acc + 0.5f);
             out_row[x] = static_cast<uint8_t>(clamp_val(iv, 0, 255));
@@ -192,22 +193,18 @@ inline bool is_fast9_corner(const uint8_t* img, int w, int x, int y, int thresh)
     int n_lo = (c0 < lo_t) + (c4 < lo_t) + (c8 < lo_t) + (c12 < lo_t);
     if (n_hi < 3 && n_lo < 3) return false;
 
-    uint32_t hi_mask = 0u;
-    uint32_t lo_mask = 0u;
-    for (int k = 0; k < 16; ++k) {
-        int v = img[(y + dy[k]) * w + (x + dx[k])];
-        if (v > hi_t) hi_mask |= (1u << k);
-        if (v < lo_t) lo_mask |= (1u << k);
+    // Check if >= 9 contiguous pixels on the 16-pixel circle are brighter or darker [R4].
+    // Scan 16 + 8 = 24 steps with wrap-around so arcs crossing index 15 -> 0 are caught.
+    int run_hi = 0;
+    int run_lo = 0;
+    for (int k = 0; k < 16 + 8; ++k) {
+        const int idx = k & 15;
+        const int v = static_cast<int>(img[(y + dy[idx]) * w + (x + dx[idx])]);
+        run_hi = (v > hi_t) ? (run_hi + 1) : 0;
+        run_lo = (v < lo_t) ? (run_lo + 1) : 0;
+        if (run_hi >= 9 || run_lo >= 9) return true;
     }
-
-    auto has_9_contiguous = [](uint32_t mask16) -> bool {
-        uint32_t m = mask16 | (mask16 << 16);
-        uint32_t m2 = m & (m >> 1);
-        uint32_t m4 = m2 & (m2 >> 2);
-        uint32_t m8 = m4 & (m4 >> 4);
-        return ((m8 & (m8 >> 1)) & 0xFFFFu) != 0u;
-    };
-    return has_9_contiguous(hi_mask) || has_9_contiguous(lo_mask);
+    return false;
 }
 
 inline float harris_score_5x5(const uint8_t* img, int w, int x, int y, float harris_k) {
@@ -231,12 +228,13 @@ inline float harris_score_5x5(const uint8_t* img, int w, int x, int y, float har
 }
 
 inline float compute_ic_angle(const uint8_t* smooth, int w, int x, int y) {
-    // Intensity centroid moments over circular patch radius = 15
+    // Intensity centroid moments over circular ORB patch (radius = 15 -> 31x31 patch) [R6, R8]
+    const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
     float m10 = 0.0f;
     float m01 = 0.0f;
-    for (int dy = -15; dy <= 15; ++dy) {
+    for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
         const uint8_t* row = smooth + (y + dy) * w;
-        int max_dx = static_cast<int>(std::sqrt(static_cast<float>(225 - dy * dy)));
+        const int max_dx = static_cast<int>(std::sqrt(static_cast<float>(r2 - dy * dy)));
         for (int dx = -max_dx; dx <= max_dx; ++dx) {
             float val = static_cast<float>(row[x + dx]);
             m10 += static_cast<float>(dx) * val;

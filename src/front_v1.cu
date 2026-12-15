@@ -84,11 +84,12 @@ __global__ void rgb_to_gray_v1(
 
     const int idx = y * w + x;
     const int base = idx * 3;
-    const int r = static_cast<int>(rgb[base + 0]);
-    const int g = static_cast<int>(rgb[base + 1]);
-    const int b = static_cast<int>(rgb[base + 2]);
-    // ITU-R BT.601 fixed-point luma [R1]
-    gray[idx] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
+    const float r = static_cast<float>(rgb[base + 0]);
+    const float g = static_cast<float>(rgb[base + 1]);
+    const float b = static_cast<float>(rgb[base + 2]);
+    // ITU-R BT.601 luma formula [R1]: Y = 0.299 R + 0.587 G + 0.114 B
+    const int lum = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b + 0.5f);
+    gray[idx] = static_cast<uint8_t>(clamp_i(lum, 0, 255));
 }
 
 __global__ void gaussian_blur_h_v1(
@@ -195,27 +196,18 @@ __device__ __forceinline__ bool is_fast9_corner_dev(
     const int dx[16] = {0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1};
     const int dy[16] = {-3, -3, -2, -1, 0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3};
 
-    uint32_t hi_mask = 0u;
-    uint32_t lo_mask = 0u;
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        const int v = static_cast<int>(img[(y + dy[k]) * w + (x + dx[k])]);
-        if (v > hi_t) hi_mask |= (1u << k);
-        if (v < lo_t) lo_mask |= (1u << k);
+    // Check if >= 9 contiguous pixels on the 16-pixel circle are brighter or darker [R4].
+    // Scan 16 + 8 = 24 steps with wrap-around so arcs crossing index 15 -> 0 are caught.
+    int run_hi = 0;
+    int run_lo = 0;
+    for (int k = 0; k < 16 + 8; ++k) {
+        const int idx = k & 15;
+        const int v = static_cast<int>(img[(y + dy[idx]) * w + (x + dx[idx])]);
+        run_hi = (v > hi_t) ? (run_hi + 1) : 0;
+        run_lo = (v < lo_t) ? (run_lo + 1) : 0;
+        if (run_hi >= 9 || run_lo >= 9) return true;
     }
-
-    // Bitwise circular 9-contiguous-bits test (matches V0 exactly)
-    uint32_t mh = hi_mask | (hi_mask << 16);
-    mh = mh & (mh >> 1);
-    mh = mh & (mh >> 2);
-    mh = mh & (mh >> 4);
-    if (((mh & (mh >> 1)) & 0xFFFFu) != 0u) return true;
-
-    uint32_t ml = lo_mask | (lo_mask << 16);
-    ml = ml & (ml >> 1);
-    ml = ml & (ml >> 2);
-    ml = ml & (ml >> 4);
-    return (((ml & (ml >> 1)) & 0xFFFFu) != 0u);
+    return false;
 }
 
 __device__ __forceinline__ float harris_score_5x5_dev(
@@ -313,12 +305,13 @@ __global__ void ic_orientation_v1(
     const int cx = static_cast<int>(kp_lx[i]);
     const int cy = static_cast<int>(kp_ly[i]);
 
-    // Intensity centroid moments over circular patch radius r = 15 [R6, R8]
+    // Intensity centroid moments over circular ORB patch (radius = 15 -> 31x31 patch) [R6, R8]
+    const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
     float m10 = 0.0f;
     float m01 = 0.0f;
-    for (int dy = -15; dy <= 15; ++dy) {
+    for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
         const uint8_t* row = smooth + (cy + dy) * w;
-        const int max_dx = static_cast<int>(sqrtf(static_cast<float>(225 - dy * dy)));
+        const int max_dx = static_cast<int>(sqrtf(static_cast<float>(r2 - dy * dy)));
         for (int dx = -max_dx; dx <= max_dx; ++dx) {
             const float val = static_cast<float>(row[cx + dx]);
             m10 += static_cast<float>(dx) * val;
@@ -482,10 +475,9 @@ void front_v1(const ImageRGB& img, const StitchConfig& cfg,
         d_smooth[l] = d_slab + off_smooth[l];
     }
 
-    // Standard 7-tap Gaussian weights for sigma = 1.6 (identical to V0 [R3])
-    static const float h_gauss_k[7] = {
-        0.032946f, 0.097782f, 0.196550f, 0.245444f, 0.196550f, 0.097782f, 0.032946f
-    };
+    // Compute 1D Gaussian weights directly from G(t) = exp(-t^2 / (2*sigma^2)) [R3]
+    float h_gauss_k[2 * GAUSSIAN_RADIUS + 1];
+    compute_gaussian_kernel_1d(GAUSSIAN_SIGMA, GAUSSIAN_RADIUS, h_gauss_k);
     int8_t h_pattern[256][4];
     get_brief_pattern(h_pattern);
 

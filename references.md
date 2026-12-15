@@ -7,14 +7,14 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
 ## 1. Xử lý ảnh & Thị giác máy tính (Stages 1–6)
 
 - **[R1] ITU-R BT.601-7 (2011).** *Studio encoding parameters of digital television for standard 4:3 and wide screen 16:9 aspect ratios.* International Telecommunication Union.
-  - *Áp dụng (Stage 1 — `rgb_to_gray`):* Chuẩn chuyển đổi ảnh màu RGB sang ảnh xám $Y = 0.299R + 0.587G + 0.114B$ ở dạng số nguyên điểm cố định 8-bit: `Y = (77*R + 150*G + 29*B + 128) >> 8`.
+  - *Áp dụng (Stage 1 — `rgb_to_gray` / `rgb_to_gray_v1`):* Công thức chuẩn chuyển ảnh màu RGB sang ảnh độ sáng (luma) trực tiếp: $Y = 0.299R + 0.587G + 0.114B$ (không dùng xấp xỉ bit-shift cố định).
 
 - **[R2] P. J. Burt and E. H. Adelson (1983).** *"The Laplacian Pyramid as a Compact Image Code."* IEEE Transactions on Communications, Vol. 31, No. 4, pp. 532–540. DOI: `10.1109/TCOM.1983.1095851`.
   - *Áp dụng (Stage 1 — `build_pyramid`):* Xây dựng tháp ảnh Gaussian đa tỉ lệ (lọc làm mịn trước khi giảm độ phân giải nhằm tránh aliasing).
 
 - **[R3] R. Szeliski (2022).** *Computer Vision: Algorithms and Applications*, 2nd Edition, Springer (bản thảo công khai: https://szeliski.org/Book/).
   - *Áp dụng:*
-    - Chương 3.2 (*Linear Filtering*): Tách lọc Gaussian 2D $k\times k$ thành 2 lượt 1D ngang + dọc (*separable convolution*), giảm độ phức tạp từ $O(k^2)$ xuống $O(2k)$ phép toán mỗi pixel.
+    - Chương 3.2 (*Linear Filtering*): Tách lọc Gaussian 2D $k\times k$ thành 2 lượt 1D ngang + dọc (*separable convolution*), giảm độ phức tạp từ $O(k^2)$ xuống $O(2k)$ phép toán mỗi pixel; trọng số 1D được tính trực tiếp từ công thức giải tích $G(t) = \frac{1}{Z}\exp\!\left(-\frac{t^2}{2\sigma^2}\right)$ với $\sigma = 1.6$ (theo Lowe `[R9]`) và bán kính $R = 3$ (kích thước $2R+1 = 7 \approx 4\sigma$, không hard-code mảng số thập phân).
     - Chương 3.5 (*Pyramids and Wavelets*): Lấy mẫu giảm độ phân giải song tuyến tính (*bilinear downsampling*) tâm nửa pixel $(x+0.5)r_x - 0.5$.
     - Chương 7.1 (*Points and Patches*) & Chương 8.2 (*Image Stitching*): Đường ống phát hiện đặc trưng, ước lượng homography, biến đổi ảnh ngược (*inverse warping*) và hòa trộn biên (*feather blending*).
 
@@ -73,7 +73,7 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
 
 ---
 
-## 4. Thuật toán sinh mẫu tất định dùng chung CPU ↔ GPU
+## 4. Sinh mẫu phân bố chuẩn tất định dùng chung CPU ↔ GPU
 
-- **[R17] G. Marsaglia (2003).** *"Xorshift RNGs."* Journal of Statistical Software, Vol. 8, No. 14, pp. 1–6. DOI: `10.18637/jss.v008.i14`.
-  - *Áp dụng (`src/common.h` — `get_brief_pattern`):* Bộ sinh giả ngẫu nhiên Xorshift32 (bộ dịch bit chuẩn `(13, 17, 5)`) với seed cố định nhằm đảm bảo bảng 256 cặp tọa độ BRIEF giống hệt nhau trên mọi hệ điều hành/trình biên dịch giữa `V0` (CPU) và `V1–V4` (GPU), không phụ thuộc `rand()` của từng nền tảng.
+- **[R17] G. E. P. Box and M. E. Muller (1958).** *"A Note on the Generation of Random Normal Deviates."* The Annals of Mathematical Statistics, Vol. 29, No. 2, pp. 610–611. DOI: `10.1214/aoms/1177706645` — kết hợp bộ sinh chuẩn ISO C++11 **Mersenne Twister (`std::mt19937`)** (M. Matsumoto & T. Nishimura, ACM TOMACS 1998).
+  - *Áp dụng (`src/common.h` — `get_brief_pattern`):* Biến đổi hai số đều $u_1, u_2 \in (0, 1]$ từ `std::mt19937(42)` thành mẫu phân bố chuẩn $\mathcal{N}(0, (S/5)^2)$ ($S = 31$, đúng theo bài báo BRIEF `[R7]`) bằng công thức $x = \sigma\sqrt{-2\ln u_1}\cos(2\pi u_2)$, $y = \sigma\sqrt{-2\ln u_1}\sin(2\pi u_2)$. Cách này đảm bảo hoàn toàn tất định giữa `V0` (CPU) và `V1–V4` (GPU) trên mọi nền tảng mà không dùng hằng số seed/bit-shift tùy ý.
