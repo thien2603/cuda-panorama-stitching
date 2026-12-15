@@ -1,0 +1,79 @@
+# References — CSC14120 Panorama Stitching (Group 12)
+
+Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh (Stages 1–6) và kỹ thuật song song hóa GPU/CUDA được sử dụng trong đồ án. Mọi hàm/kernel trong `src/v0_orb_stitch.cpp`, `src/front_v1.cu`, `src/back_v1.cu` đều ánh xạ trực tiếp tới mã trích dẫn `[R1]`–`[R16]` dưới đây và **không tùy biến tham số/hằng số theo tập ảnh**.
+
+---
+
+## 1. Xử lý ảnh & Thị giác máy tính (Stages 1–6)
+
+- **[R1] ITU-R BT.601-7 (2011).** *Studio encoding parameters of digital television for standard 4:3 and wide screen 16:9 aspect ratios.* International Telecommunication Union.
+  - *Áp dụng (Stage 1 — `rgb_to_gray`):* Chuẩn chuyển đổi ảnh màu RGB sang ảnh xám $Y = 0.299R + 0.587G + 0.114B$ ở dạng số nguyên điểm cố định 8-bit: `Y = (77*R + 150*G + 29*B + 128) >> 8`.
+
+- **[R2] P. J. Burt and E. H. Adelson (1983).** *"The Laplacian Pyramid as a Compact Image Code."* IEEE Transactions on Communications, Vol. 31, No. 4, pp. 532–540. DOI: `10.1109/TCOM.1983.1095851`.
+  - *Áp dụng (Stage 1 — `build_pyramid`):* Xây dựng tháp ảnh Gaussian đa tỉ lệ (lọc làm mịn trước khi giảm độ phân giải nhằm tránh aliasing).
+
+- **[R3] R. Szeliski (2022).** *Computer Vision: Algorithms and Applications*, 2nd Edition, Springer (bản thảo công khai: https://szeliski.org/Book/).
+  - *Áp dụng:*
+    - Chương 3.2 (*Linear Filtering*): Tách lọc Gaussian 2D $k\times k$ thành 2 lượt 1D ngang + dọc (*separable convolution*), giảm độ phức tạp từ $O(k^2)$ xuống $O(2k)$ phép toán mỗi pixel.
+    - Chương 3.5 (*Pyramids and Wavelets*): Lấy mẫu giảm độ phân giải song tuyến tính (*bilinear downsampling*) tâm nửa pixel $(x+0.5)r_x - 0.5$.
+    - Chương 7.1 (*Points and Patches*) & Chương 8.2 (*Image Stitching*): Đường ống phát hiện đặc trưng, ước lượng homography, biến đổi ảnh ngược (*inverse warping*) và hòa trộn biên (*feather blending*).
+
+- **[R4] E. Rosten and T. Drummond (2006).** *"Machine Learning for High-Speed Corner Detection."* Proceedings of the 9th European Conference on Computer Vision (ECCV 2006), LNCS 3951, pp. 430–443. DOI: `10.1007/11744023_34`.
+  - *Áp dụng (Stage 2 — `fast9_harris_v1`):* Bộ phát hiện góc FAST-9 trên vòng tròn Bresenham bán kính 3 (16 pixel), gồm bước loại nhanh 4 hướng chính (vị trí 0, 4, 8, 12) và kiểm tra 9 pixel liên tiếp sáng hơn hoặc tối hơn tâm một ngưỡng $t$.
+
+- **[R5] C. Harris and M. Stephens (1988).** *"A Combined Corner and Edge Detector."* Proceedings of the 4th Alvey Vision Conference, pp. 147–151. DOI: `10.5244/C.2.23`.
+  - *Áp dụng (Stage 2 — `fast9_harris_v1`):* Điểm góc Harris trên cửa sổ $5\times 5$ từ ma trận đạo hàm cấu trúc $M = \sum (\nabla I)(\nabla I)^T$ với phản hồi $R = \det(M) - k \cdot (\operatorname{tr}(M))^2$ ($k = 0.04$).
+
+- **[R6] P. L. Rosin (1999).** *"Measuring Corner Properties."* Computer Vision and Image Understanding (CVIU), Vol. 73, No. 2, pp. 291–307. DOI: `10.1006/cviu.1998.0719`.
+  - *Áp dụng (Stage 2 — `ic_orientation_v1`):* Tính hướng đặc trưng bằng tâm khối cường độ (*Intensity Centroid*) trên hình tròn bán kính $r = 15$: $m_{10} = \sum x I(x,y)$, $m_{01} = \sum y I(x,y)$, $\theta = \operatorname{atan2}(m_{01}, m_{10})$.
+
+- **[R7] M. Calonder, V. Lepetit, C. Strecha, and P. Fua (2010).** *"BRIEF: Binary Robust Independent Elementary Features."* Proceedings of the 11th European Conference on Computer Vision (ECCV 2010), LNCS 6314, pp. 778–792. DOI: `10.1007/978-3-642-15561-1_56`.
+  - *Áp dụng (Stage 3 — `rbrief_describe_v1`, `get_brief_pattern`):* Bộ mô tả nhị phân 256-bit bằng so sánh cặp cường độ trên ảnh đã làm mịn với phân bố lấy mẫu xấp xỉ Gaussian đẳng hướng quanh tâm patch; khoảng cách so khớp bằng Hamming distance.
+
+- **[R8] E. Rublee, V. Rabaud, K. Konolige, and G. Bradski (2011).** *"ORB: An Efficient Alternative to SIFT or SURF."* Proceedings of the IEEE International Conference on Computer Vision (ICCV 2011), pp. 2564–2571. DOI: `10.1109/ICCV.2011.6126544`.
+  - *Áp dụng (Stages 1–3 tổng thể):* Kiến trúc kết hợp tháp ảnh đa tỉ lệ (`scale_factor = 1.2`), phát hiện FAST-9, xếp hạng bằng điểm Harris, tính hướng Intensity Centroid và xoay mẫu BRIEF theo hướng keypoint (*steered/rotated BRIEF* — rBRIEF).
+
+- **[R9] D. G. Lowe (2004).** *"Distinctive Image Features from Scale-Invariant Keypoints."* International Journal of Computer Vision (IJCV), Vol. 60, No. 2, pp. 91–110. DOI: `10.1023/B:VISI.0000029664.99615.94`.
+  - *Áp dụng (Stage 4 — `bf_hamming_match_v1`):* Kiểm tra tỉ lệ khoảng cách láng giềng gần nhất và gần nhì (*Lowe's ratio test*: $d_1 < \tau \cdot d_2$) để loại các cặp khớp mơ hồ.
+
+- **[R10] M. A. Fischler and R. C. Bolles (1981).** *"Random Sample Consensus: A Paradigm for Model Fitting with Applications to Image Analysis and Automated Cartography."* Communications of the ACM, Vol. 24, No. 6, pp. 381–395. DOI: `10.1145/358669.358692`.
+  - *Áp dụng (Stage 5 — `ransac_eval_v1`):* Ước lượng mô hình bền vững trước nhiễu ngoại lai (outliers) bằng lấy mẫu ngẫu nhiên 4 điểm và đếm tập đồng thuận (inliers).
+
+- **[R11] R. Hartley and A. Zisserman (2004).** *Multiple View Geometry in Computer Vision*, 2nd Edition, Cambridge University Press.
+  - *Áp dụng (Stage 5 — Normalized 4-pt DLT & All-inlier DLT + LM refinement):* Chuẩn hóa đẳng hướng tọa độ Hartley trước khi giải phương trình tuyến tính trực tiếp (DLT, Chương 4.4) và tinh chỉnh phi tuyến Levenberg–Marquardt (Chương 4.6).
+
+- **[R12] M. Brown and D. G. Lowe (2007).** *"Automatic Panoramic Image Stitching using Invariant Features."* International Journal of Computer Vision (IJCV), Vol. 74, No. 1, pp. 59–73. DOI: `10.1007/s11263-006-0002-3`.
+  - *Áp dụng (Stage 6 — `gain_comp_v1`, `warp_blend_v1`):* Cân bằng phơi sáng vùng chồng lấn (*gain compensation*) và hòa trộn mịn tuyến tính theo khoảng cách biên (*feather blending*).
+
+- **[R13] S. K. Nayar (2025).** *"Image Stitching."* First Principles of Computer Vision (FPCV) Monograph FPCV-2-4, Columbia University (https://fpcv.cs.columbia.edu/).
+  - *Áp dụng:* Tài liệu nền tảng do môn học CSC14120 khuyến nghị cho mô hình hóa bài toán ghép ảnh panorama và chuỗi 6 bước pipeline.
+
+---
+
+## 2. Lập trình song song GPU & Tối ưu bộ nhớ CUDA
+
+- **[R14] NVIDIA Corporation (2024).** *CUDA C++ Programming Guide* & *CUDA C++ Best Practices Guide.* https://docs.nvidia.com/cuda/
+  - *Áp dụng:*
+    - **Phân chia công việc đồng đều giữa các lõi SM (*Thread/Block Decomposition*):** Lưới 2D khối `16×16` (`256` threads/block — bội số của warp size `32`) cho các kernel xử lý pixel (Stage 1, Stage 2 FAST/Harris/NMS, Stage 6 Warp/Blend) và lưới 1D khối `128` threads/block cho các kernel xử lý theo keypoint/hypothesis (Stage 2 Orientation, Stage 3 rBRIEF, Stage 4 Matching, Stage 5 RANSAC).
+    - **Truy cập bộ nhớ hợp nhất (*Global Memory Coalescing*) & Bố cục SoA:** Ánh xạ `threadIdx.x` dọc theo trục ngang `x` của ảnh để 32 thread trong một warp truy cập các byte liền kề nhau trên cùng cache line (32B/128B); lưu `DeviceFeatures` dạng *Structure of Arrays (SoA)* (`x[]`, `y[]`, `score[]`, `angle[]`, `level[]`, `desc[]`).
+    - **Hiệu quả truyền dữ liệu (*Minimize Host–Device Data Transfers*):** Đẩy ảnh RGB lên GPU một lần duy nhất ở đầu Stage 1, giữ toàn bộ 6 tầng tháp ảnh (`raw`, `smooth`) và buffer trung gian thường trú trên bộ nhớ thiết bị qua Stage 1 → 2 → 3, và bàn giao trực tiếp `DeviceFeatures` trên GPU sang Stage 4 mà không chép ngược về host.
+    - **Tái sử dụng bộ nhớ (*Scratch Buffer Reuse*):** Cấp phát 1 lần các buffer dùng chung (`d_blur_tmp`, `d_score_map`) theo kích thước tầng 0 và tái sử dụng cho cả 6 tầng tháp ảnh để tránh chi phí `cudaMalloc`/`cudaFree` lặp lại và kiểm soát dung lượng VRAM (phù hợp GPU 8 GB).
+    - **Cơ chế thu gọn song song & nội tại phần cứng:** Dùng `atomicAdd` thu gọn danh sách keypoint sống sót sau NMS (V1 cơ bản) và hàm phần cứng `__popc` cho khoảng cách Hamming (Stage 4).
+    - **Đo thời gian chính xác:** Dùng `cudaEventRecord` / `cudaEventElapsedTime` cho mọi kernel và truyền dữ liệu H2D/D2H, tách biệt với warm-up và Disk I/O.
+
+- **[R15] D. B. Kirk and W.-M. W. Hwu (2022).** *Programming Massively Parallel Processors: A Hands-on Approach*, 4th Edition, Morgan Kaufmann (Elsevier).
+  - *Áp dụng:* Thiết kế phép tích chập tách được (*separable stencil*, Chương 7), tối ưu băng thông bộ nhớ và hợp nhất truy cập (*memory coalescing*, Chương 6), phân hoạch dữ liệu đồng đều trên lưới thread GPU, và nền tảng cho các phiên bản tối ưu tiếp theo (tiling bộ nhớ chia sẻ ở V2, giảm thiểu nguyên tử bằng prefix-sum ở V3, chồng lắp stream ở V4).
+
+---
+
+## 3. Thư viện I/O mã nguồn mở (chỉ dùng đọc/ghi đĩa)
+
+- **[R16] S. Barrett (2010–2023).** *stb — Single-File Public Domain Libraries for C/C++* (`stb_image.h` v2.30, `stb_image_write.h` v1.16). https://github.com/nothings/stb
+  - *Áp dụng:* Chỉ dùng tại `src/main.cu` và `src/stb_impl.cpp` cho đọc ảnh đầu vào (`stbi_load`) và ghi ảnh panorama kết quả (`stbi_write_jpg/png/bmp`). Không tham gia bất kỳ thuật toán tính toán nào và bị loại trừ hoàn toàn khỏi thời gian đo hiệu năng.
+
+---
+
+## 4. Thuật toán sinh mẫu tất định dùng chung CPU ↔ GPU
+
+- **[R17] G. Marsaglia (2003).** *"Xorshift RNGs."* Journal of Statistical Software, Vol. 8, No. 14, pp. 1–6. DOI: `10.18637/jss.v008.i14`.
+  - *Áp dụng (`src/common.h` — `get_brief_pattern`):* Bộ sinh giả ngẫu nhiên Xorshift32 (bộ dịch bit chuẩn `(13, 17, 5)`) với seed cố định nhằm đảm bảo bảng 256 cặp tọa độ BRIEF giống hệt nhau trên mọi hệ điều hành/trình biên dịch giữa `V0` (CPU) và `V1–V4` (GPU), không phụ thuộc `rand()` của từng nền tảng.
