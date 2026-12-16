@@ -224,16 +224,17 @@ __device__ inline float harris_score_5x5_dev(const uint8_t* img, int w, int x, i
         const uint8_t* r_next = img + (y + dy + 1) * w;
         for (int dx = -2; dx <= 2; ++dx) {
             int xx = x + dx;
-            float ix = 0.5f * (static_cast<float>(r_curr[xx + 1]) - static_cast<float>(r_curr[xx - 1]));
-            float iy = 0.5f * (static_cast<float>(r_next[xx]) - static_cast<float>(r_prev[xx]));
-            sxx += ix * ix;
-            syy += iy * iy;
-            sxy += ix * iy;
+            // Explicit round-to-nearest ops: no FMA contraction, identical to the CPU V0 at any -fmad setting.
+            const float ix = __fmul_rn(0.5f, __fsub_rn(static_cast<float>(r_curr[xx + 1]), static_cast<float>(r_curr[xx - 1])));
+            const float iy = __fmul_rn(0.5f, __fsub_rn(static_cast<float>(r_next[xx]), static_cast<float>(r_prev[xx])));
+            sxx = __fadd_rn(sxx, __fmul_rn(ix, ix));
+            syy = __fadd_rn(syy, __fmul_rn(iy, iy));
+            sxy = __fadd_rn(sxy, __fmul_rn(ix, iy));
         }
     }
-    float det = sxx * syy - sxy * sxy;
-    float tr = sxx + syy;
-    return det - harris_k * tr * tr;
+    const float det = __fsub_rn(__fmul_rn(sxx, syy), __fmul_rn(sxy, sxy));
+    const float tr = __fadd_rn(sxx, syy);
+    return __fsub_rn(det, __fmul_rn(__fmul_rn(harris_k, tr), tr));
 }
 
 __global__ void harris_response_v1(
