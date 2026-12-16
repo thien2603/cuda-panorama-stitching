@@ -88,30 +88,32 @@ __global__ void nms_bin_cells_warp_v3(
 void launch_stage2_harris_and_nms(helper::FrontWork& W, int l, const StitchConfig& cfg,
                                   int num_sms, helper::PhaseEvents& ev) {
     const int w = W.w[l], h = W.h[l], b = cfg.border_margin;
-    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
-    const dim3 inside(div_up(w - 2 * b, v1::FRONT_BX), div_up(h - 2 * b, v1::FRONT_BY));
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
+    const dim3 inside(div_up(w - 2 * b, bx), div_up(h - 2 * b, by));
 
     harris_dense_v3<<<num_sms * 8, 128>>>(
         W.raw[l], w, W.cand, W.ncand + l, static_cast<int>(W.px0), W.score, cfg.harris_k);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_HARRIS_B);
     nms_bin_cells_warp_v3<<<inside, block>>>(
         W.score, w, h, b, W.keys + W.specs[l].key_offset,
         W.counts + l * NUM_CELLS, W.specs[l].cell_cap);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_NMS);
 }
 
 void launch_stage2_detect(helper::FrontWork& W, const StitchConfig& cfg,
                           int num_sms, helper::PhaseEvents& ev) {
-    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
     const int b = cfg.border_margin;
     for (int l = 0; l < W.num_levels; ++l) {
         const int w = W.w[l], h = W.h[l];
-        const dim3 grid(div_up(w, v1::FRONT_BX), div_up(h, v1::FRONT_BY));
+        const dim3 grid(div_up(w, bx), div_up(h, by));
         CUDA_CHECK(cudaMemsetAsync(W.score, 0, sizeof(float) * static_cast<size_t>(w) * static_cast<size_t>(h)));
-        ev.mark(helper::PH_S2);
+        ev.mark(helper::PH_MEMSET);
         fast_compact_v3<<<grid, block>>>(
             W.raw[l], w, h, b, cfg.fast_threshold, W.cand, W.ncand + l, static_cast<int>(W.px0));
-        ev.mark(helper::PH_S2);
+        ev.mark(helper::PH_FAST_A);
         launch_stage2_harris_and_nms(W, l, cfg, num_sms, ev);
     }
 }

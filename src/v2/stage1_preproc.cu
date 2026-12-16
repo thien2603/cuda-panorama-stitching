@@ -43,22 +43,23 @@ __global__ void gaussian_blur_v_const(
     dst[y * w + x] = static_cast<uint8_t>(helper::clamp_i(iv, 0, 255));
 }
 
-void launch_stage1(helper::FrontWork& W, const StitchConfig&, helper::PhaseEvents& ev) {
+void launch_stage1(helper::FrontWork& W, const StitchConfig& cfg, helper::PhaseEvents& ev) {
     static bool ck_ready = false;
     if (!ck_ready) {
         CUDA_CHECK(cudaMemcpyToSymbol(ck, GAUSSIAN_K7, sizeof(GAUSSIAN_K7)));
         ck_ready = true;
     }
 
-    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
     for (int l = 0; l < W.num_levels; ++l) {
         const int w = W.w[l], h = W.h[l];
-        const dim3 grid(helper::div_up(w, v1::FRONT_BX), helper::div_up(h, v1::FRONT_BY));
-        v1::launch_stage1_gray_or_down(W, l, ev);
+        const dim3 grid(helper::div_up(w, bx), helper::div_up(h, by));
+        v1::launch_stage1_gray_or_down(W, l, cfg, ev);
         gaussian_blur_h_const<<<grid, block>>>(W.raw[l], W.tmp, w, h);
-        ev.mark(helper::PH_S1);
+        ev.mark(helper::PH_BLUR_H);
         gaussian_blur_v_const<<<grid, block>>>(W.tmp, W.smooth[l], w, h);
-        ev.mark(helper::PH_S1);
+        ev.mark(helper::PH_BLUR_V);
     }
 }
 

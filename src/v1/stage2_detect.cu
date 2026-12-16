@@ -211,19 +211,20 @@ __global__ void ic_orientation_scatter_v3(
 
 void launch_stage2_detect(helper::FrontWork& W, const StitchConfig& cfg,
                           int, helper::PhaseEvents& ev) {
-    const dim3 block(FRONT_BX, FRONT_BY);
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
     const int b = cfg.border_margin;
     for (int l = 0; l < W.num_levels; ++l) {
         const int w = W.w[l], h = W.h[l];
-        const dim3 grid(div_up(w, FRONT_BX), div_up(h, FRONT_BY));
-        const dim3 inside(div_up(w - 2 * b, FRONT_BX), div_up(h - 2 * b, FRONT_BY));
+        const dim3 grid(div_up(w, bx), div_up(h, by));
+        const dim3 inside(div_up(w - 2 * b, bx), div_up(h - 2 * b, by));
         harris_response_v1<<<grid, block>>>(
             W.raw[l], W.score, w, h, b, cfg.fast_threshold, cfg.harris_k);
-        ev.mark(helper::PH_S2);
+        ev.mark(helper::PH_DETECT);
         nms_bin_cells_v3<<<inside, block>>>(
             W.score, w, h, b, W.keys + W.specs[l].key_offset,
             W.counts + l * NUM_CELLS, W.specs[l].cell_cap);
-        ev.mark(helper::PH_S2);
+        ev.mark(helper::PH_NMS);
     }
 }
 
@@ -237,10 +238,10 @@ void launch_stage2_topk_orient(helper::FrontWork& W, const StitchConfig&,
     launch_stage2_offsets(W);
     topk_cell_select_v1<<<div_up(L * NUM_CELLS, 32), 32>>>(W.lv, W.keys, W.counts, W.off, L);
     topk_level_merge_v1<<<1, 32>>>(W.lv, W.keys, W.counts, W.off, W.sel, L);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_TOPK);
     ic_orientation_scatter_v3<<<dim3(div_up(W.quota0, 128), L), 128>>>(
         W.lv, W.sel, W.off, W.f, W.lx, W.ly);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_ORIENT);
 }
 
 }  // namespace v1

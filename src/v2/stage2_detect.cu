@@ -196,11 +196,11 @@ void launch_stage2_topk_orient(helper::FrontWork& W, const StitchConfig& cfg,
     bitonic_sort_cells_v3<<<L * NUM_CELLS, SORT_THREADS>>>(W.lv, W.keys, W.counts);
     parallel_rank_merge_v3<<<L * NUM_CELLS, SORT_THREADS>>>(W.lv, W.keys, W.counts, W.off, W.sel);
     canonicalize_level_v3<<<L, SORT_THREADS, smem>>>(W.sel, W.off);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_TOPK);
 
     ic_orientation_warp_v2<<<div_up(cfg.max_keypoints * 32, WARP_BLOCK), WARP_BLOCK>>>(
         W.lv, W.sel, W.off, L, W.f, W.lx, W.ly);
-    ev.mark(helper::PH_S2);
+    ev.mark(helper::PH_ORIENT);
 }
 
 }  // namespace v2

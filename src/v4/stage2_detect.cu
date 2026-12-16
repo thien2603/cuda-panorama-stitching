@@ -34,15 +34,16 @@ __global__ void fast_compact_v4(
 
 void launch_stage2_detect(helper::FrontWork& W, const StitchConfig& cfg,
                           int num_sms, helper::PhaseEvents& ev) {
-    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
     const int b = cfg.border_margin;
     for (int l = 0; l < W.num_levels; ++l) {
         const int w = W.w[l], h = W.h[l];
-        const dim3 grid(helper::div_up(w, v1::FRONT_BX), helper::div_up(h, v1::FRONT_BY));
+        const dim3 grid(helper::div_up(w, bx), helper::div_up(h, by));
         fast_compact_v4<<<grid, block>>>(
             W.raw[l], w, h, b, cfg.fast_threshold, W.cand, W.ncand + l,
             static_cast<int>(W.px0), W.score);
-        ev.mark(helper::PH_S2);
+        ev.mark(helper::PH_FAST_A);
         v3::launch_stage2_harris_and_nms(W, l, cfg, num_sms, ev);
     }
 }

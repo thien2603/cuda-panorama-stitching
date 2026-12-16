@@ -111,7 +111,7 @@ void launch_stage1(helper::FrontWork& W, const StitchConfig&, helper::PhaseEvent
             stage1_fused_v4<false><<<grid, dim3(FBX, FBY)>>>(
                 W.smooth[l - 1], W.w[l - 1], W.h[l - 1], W.raw[l], W.smooth[l], W.w[l], W.h[l]);
         }
-        ev.mark(helper::PH_S1);
+        ev.mark(helper::PH_S1FUSED);
     }
 }
 

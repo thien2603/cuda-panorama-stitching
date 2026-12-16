@@ -93,29 +93,32 @@ __global__ void downsample_bilinear_v1(
     dst[y * dw + x] = static_cast<uint8_t>(helper::clamp_i(iv, 0, 255));
 }
 
-void launch_stage1_gray_or_down(helper::FrontWork& W, int l, helper::PhaseEvents& ev) {
+void launch_stage1_gray_or_down(helper::FrontWork& W, int l,
+                                const StitchConfig& cfg, helper::PhaseEvents& ev) {
     const int w = W.w[l], h = W.h[l];
-    const dim3 block(FRONT_BX, FRONT_BY);
-    const dim3 grid(helper::div_up(w, FRONT_BX), helper::div_up(h, FRONT_BY));
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
+    const dim3 grid(helper::div_up(w, bx), helper::div_up(h, by));
     if (l == 0) {
         rgb_to_gray_v1<<<grid, block>>>(W.rgb, W.raw[0], w, h);
     } else {
         downsample_bilinear_v1<<<grid, block>>>(
             W.smooth[l - 1], W.w[l - 1], W.h[l - 1], W.raw[l], w, h);
     }
-    ev.mark(helper::PH_S1);
+    ev.mark(l == 0 ? helper::PH_GRAY : helper::PH_DOWN);
 }
 
-void launch_stage1(helper::FrontWork& W, const StitchConfig&, helper::PhaseEvents& ev) {
-    const dim3 block(FRONT_BX, FRONT_BY);
+void launch_stage1(helper::FrontWork& W, const StitchConfig& cfg, helper::PhaseEvents& ev) {
+    const int bx = cfg.front_bx, by = cfg.front_by;
+    const dim3 block(bx, by);
     for (int l = 0; l < W.num_levels; ++l) {
         const int w = W.w[l], h = W.h[l];
-        const dim3 grid(helper::div_up(w, FRONT_BX), helper::div_up(h, FRONT_BY));
-        launch_stage1_gray_or_down(W, l, ev);
+        const dim3 grid(helper::div_up(w, bx), helper::div_up(h, by));
+        launch_stage1_gray_or_down(W, l, cfg, ev);
         gaussian_blur_h_v1<<<grid, block>>>(W.raw[l], W.tmp, W.weights, w, h);
-        ev.mark(helper::PH_S1);
+        ev.mark(helper::PH_BLUR_H);
         gaussian_blur_v_v1<<<grid, block>>>(W.tmp, W.smooth[l], W.weights, w, h);
-        ev.mark(helper::PH_S1);
+        ev.mark(helper::PH_BLUR_V);
     }
 }
 

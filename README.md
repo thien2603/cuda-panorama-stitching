@@ -24,8 +24,8 @@
 > device primitives in `src/helper/`). `--version N` runs all six stages of version `VN`.
 
 > **Final report notebook:** `Group12_Final_Report_T4.ipynb` (structure of Section 5.2 of the
-> assignment; all outputs saved from a Run-all on Colab Tesla T4). It clones this repository,
-> builds `./stitch` and the Stage 1-3 benchmark `final_s123/s123.cu`, then measures V0-V4.
+> assignment; all outputs saved from a Run-all on Colab Tesla T4). It clones the `main` branch of
+> this repository, builds `./stitch`, and benchmarks & profiles V0–V4.
 
 ## 2. Compilation Commands
 

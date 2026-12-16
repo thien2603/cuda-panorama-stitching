@@ -73,7 +73,7 @@ void launch_stage3(helper::FrontWork& W, const StitchConfig&,
         rbrief_describe_v1<<<helper::div_up(W.n, 128), 128>>>(
             W.meta, W.lx, W.ly, W.f.angle, W.f.level, W.pat, W.f.desc, W.n);
     }
-    ev.mark(helper::PH_S3);
+    ev.mark(helper::PH_DESC);
 }
 
 }  // namespace v1

@@ -61,7 +61,7 @@ void launch_stage3(helper::FrontWork& W, const StitchConfig& cfg,
                    helper::PhaseEvents& ev, double[helper::PH_COUNT]) {
     rbrief_warp_v2<<<helper::div_up(cfg.max_keypoints * 32, WARP_BLOCK), WARP_BLOCK>>>(
         W.meta, W.lx, W.ly, W.f.angle, W.f.level, W.pat, W.f.desc, W.off + W.num_levels);
-    ev.mark(helper::PH_S3);
+    ev.mark(helper::PH_DESC);
     CUDA_CHECK(cudaMemcpy(&W.n, W.off + W.num_levels, sizeof(int), cudaMemcpyDeviceToHost));
     ev.mark(helper::PH_D2H);
 }

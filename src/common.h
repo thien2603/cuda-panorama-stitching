@@ -115,6 +115,25 @@ struct StitchConfig {
     float base_ransac_thresh = 4.0f;  // at 1280px width; scaled linearly with W_A
     uint32_t ransac_seed = 42u;
     bool enable_gain_comp = true;
+    int front_bx = 32;
+    int front_by = 4;
+};
+
+enum FrontKernelIdx {
+    FK_GRAY = 0,
+    FK_DOWN,
+    FK_BLUR_H,
+    FK_BLUR_V,
+    FK_S1FUSED,
+    FK_DETECT,
+    FK_MEMSET,
+    FK_FAST_A,
+    FK_HARRIS_B,
+    FK_NMS,
+    FK_TOPK,
+    FK_ORIENT,
+    FK_DESC,
+    FK_COUNT
 };
 
 struct StageTimings {
@@ -130,6 +149,7 @@ struct StageTimings {
     double total_kernel_ms = 0.0;       // GPU kernel-only time (0.0 for V0 CPU)
     double total_compute_ms = 0.0;
     double end_to_end_ms = 0.0;
+    double front_k_ms[FK_COUNT] = {0.0};
 };
 
 struct StitchResult {

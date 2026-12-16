@@ -268,6 +268,9 @@ int main(int argc, char** argv) {
             save_h_path = argv[++i];
         } else if (arg == "--dump-features" && i + 1 < argc) {
             dump_feat_prefix = argv[++i];
+        } else if (arg == "--block" && i + 2 < argc) {
+            cfg.front_bx = std::max(1, std::atoi(argv[++i]));
+            cfg.front_by = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--no-gain") {
             cfg.enable_gain_comp = false;
         } else if (arg == "--help" || arg == "-h") {
@@ -371,6 +374,7 @@ int main(int argc, char** argv) {
         avg_t.total_kernel_ms += t.total_kernel_ms;
         avg_t.total_compute_ms += t.total_compute_ms;
         avg_t.end_to_end_ms += t.end_to_end_ms;
+        for (int k = 0; k < FK_COUNT; ++k) avg_t.front_k_ms[k] += t.front_k_ms[k];
 
         min_t.stage1_preproc_ms = std::min(min_t.stage1_preproc_ms, t.stage1_preproc_ms);
         min_t.stage2_detect_ms = std::min(min_t.stage2_detect_ms, t.stage2_detect_ms);
@@ -402,6 +406,7 @@ int main(int argc, char** argv) {
     avg_t.total_kernel_ms *= inv_r;
     avg_t.total_compute_ms *= inv_r;
     avg_t.end_to_end_ms *= inv_r;
+    for (int k = 0; k < FK_COUNT; ++k) avg_t.front_k_ms[k] *= inv_r;
 
     if (!save_image_rgb(out_path, last_res.panorama)) {
         return 1;
@@ -479,8 +484,15 @@ int main(int argc, char** argv) {
        << ",\"transfer_ms\":" << avg_transfer_total_ms
        << ",\"transfer_min_ms\":" << min_transfer_total_ms
        << ",\"e2e_ms\":" << avg_t.end_to_end_ms
-       << ",\"e2e_min_ms\":" << min_t.end_to_end_ms
-       << ",\"H\":[" << std::setprecision(10);
+       << ",\"e2e_min_ms\":" << min_t.end_to_end_ms;
+    static const char* FK_NAMES[FK_COUNT] = {
+        "gray", "down", "blurH", "blurV", "s1fused", "detect",
+        "memset", "fastA", "harrisB", "nms", "topk", "orient", "desc"
+    };
+    for (int k = 0; k < FK_COUNT; ++k) {
+        js << ",\"" << FK_NAMES[k] << "\":" << avg_t.front_k_ms[k];
+    }
+    js << ",\"H\":[" << std::setprecision(10);
     for (int i = 0; i < 9; ++i) {
         if (i > 0) js << ",";
         js << last_res.H[i];

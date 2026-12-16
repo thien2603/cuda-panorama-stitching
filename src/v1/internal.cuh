@@ -23,7 +23,8 @@ static constexpr int FRONT_BX = 32;
 static constexpr int FRONT_BY = 4;
 
 // Stage 1 (V1): Global-memory grayscale/downsample + separable 7-tap Gaussian pyramid
-void launch_stage1_gray_or_down(helper::FrontWork& W, int level, helper::PhaseEvents& ev);
+void launch_stage1_gray_or_down(helper::FrontWork& W, int level,
+                                const StitchConfig& cfg, helper::PhaseEvents& ev);
 void launch_stage1(helper::FrontWork& W, const StitchConfig& cfg, helper::PhaseEvents& ev);
 
 // Stage 2 (V1): FAST-9 + Harris 5x5 + 3x3 NMS binning + 1-thread/cell Top-K + 1-thread/kp IC orientation

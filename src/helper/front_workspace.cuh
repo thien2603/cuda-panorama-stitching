@@ -22,10 +22,20 @@
 namespace helper {
 
 enum FrontPhase {
-    PH_S1 = 0,
-    PH_S2,
-    PH_S3,
-    PH_H2D,
+    PH_GRAY = FK_GRAY,
+    PH_DOWN = FK_DOWN,
+    PH_BLUR_H = FK_BLUR_H,
+    PH_BLUR_V = FK_BLUR_V,
+    PH_S1FUSED = FK_S1FUSED,
+    PH_DETECT = FK_DETECT,
+    PH_MEMSET = FK_MEMSET,
+    PH_FAST_A = FK_FAST_A,
+    PH_HARRIS_B = FK_HARRIS_B,
+    PH_NMS = FK_NMS,
+    PH_TOPK = FK_TOPK,
+    PH_ORIENT = FK_ORIENT,
+    PH_DESC = FK_DESC,
+    PH_H2D = FK_COUNT,
     PH_D2H,
     PH_COUNT
 };
@@ -222,7 +232,7 @@ inline void run_front_pipeline(
     ev.mark(PH_H2D);
     CUDA_CHECK(cudaMemsetAsync(W.counts, 0, sizeof(int) * static_cast<size_t>(W.num_levels * NUM_CELLS)));
     CUDA_CHECK(cudaMemsetAsync(W.ncand, 0, sizeof(int) * static_cast<size_t>(W.num_levels)));
-    ev.mark(PH_S2);
+    ev.mark(PH_MEMSET);
 
     stage1_fn(W, cfg, ev);
     stage2_detect_fn(W, cfg, rt.num_sms, ev);
@@ -232,12 +242,17 @@ inline void run_front_pipeline(
     ev.finish(ph);
     out.n = W.n;
 
-    t.stage1_preproc_ms += ph[PH_S1];
-    t.stage2_detect_ms += ph[PH_S2];
-    t.stage3_describe_ms += ph[PH_S3];
-    t.total_kernel_ms += ph[PH_S1] + ph[PH_S2] + ph[PH_S3];
+    const double s1 = ph[PH_GRAY] + ph[PH_DOWN] + ph[PH_BLUR_H] + ph[PH_BLUR_V] + ph[PH_S1FUSED];
+    const double s2 = ph[PH_DETECT] + ph[PH_MEMSET] + ph[PH_FAST_A] + ph[PH_HARRIS_B] +
+                      ph[PH_NMS] + ph[PH_TOPK] + ph[PH_ORIENT];
+    const double s3 = ph[PH_DESC];
+    t.stage1_preproc_ms += s1;
+    t.stage2_detect_ms += s2;
+    t.stage3_describe_ms += s3;
+    t.total_kernel_ms += s1 + s2 + s3;
     t.h2d_transfer_ms += ph[PH_H2D];
     t.d2h_transfer_ms += ph[PH_D2H];
+    for (int k = 0; k < FK_COUNT; ++k) t.front_k_ms[k] += ph[k];
 }
 
 }  // namespace helper
