@@ -1,5 +1,5 @@
 /**
- * @file v1_internal.cuh
+ * @file v1/internal.cuh
  * @brief Internal shared structs and per-stage entry points for V1 Basic CUDA.
  *        Follows SUBMISSION_FULL.md Section 3: straightforward 1-thread-per-unit
  *        kernels using global memory only (optimizations reserved for V2..V4).

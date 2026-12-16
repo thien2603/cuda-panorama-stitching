@@ -1,9 +1,9 @@
 /**
- * @file v0_stage3_describe.cpp
+ * @file v0/stage3_describe.cpp
  * @brief V0 Stage 3 (CPU): 256-bit rotated BRIEF binary descriptor extraction [R7, R8].
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 #include <cmath>
 

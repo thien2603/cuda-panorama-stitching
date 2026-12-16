@@ -1,9 +1,9 @@
 /**
- * @file v0_stage4_match.cpp
+ * @file v0/stage4_match.cpp
  * @brief V0 Stage 4 (CPU): Brute-force 256-bit Hamming matching [R7] + Lowe's ratio test [R9].
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 namespace v0 {
 namespace {

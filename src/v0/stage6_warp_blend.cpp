@@ -1,10 +1,10 @@
 /**
- * @file v0_stage6_warp_blend.cpp
+ * @file v0/stage6_warp_blend.cpp
  * @brief V0 Stage 6 (CPU): Canvas bounds check, overlap RGB gain compensation,
  *        inverse bilinear warping, and analytic edge feathering [R3, R12].
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 #include <algorithm>
 #include <cmath>

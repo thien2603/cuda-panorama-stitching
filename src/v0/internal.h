@@ -1,5 +1,5 @@
 /**
- * @file v0_internal.h
+ * @file v0/internal.h
  * @brief Internal stage declarations shared across V0 sequential CPU modules.
  */
 

@@ -1,5 +1,5 @@
 /**
- * @file v1_stage2_detect.cu
+ * @file v1/stage2_detect.cu
  * @brief V1 Basic CUDA — Stage 2 (Keypoint Detection):
  *        Direct 1-thread-per-unit GPU parallelization of V0 Stage 2 using global memory only.
  *          - fast9_harris_v1   : 2D 16x16, verbatim OpenCV CUDA FAST-9 [R4] + Harris 5x5 [R5]
@@ -8,7 +8,7 @@
  *          - ic_orientation_v1 : 1D 128, 1 thread/keypoint, r=15 Intensity Centroid [R6, R8]
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 #include "opencv_fast_cuda.cuh"
 
 #include <algorithm>

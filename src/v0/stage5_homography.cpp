@@ -1,11 +1,11 @@
 /**
- * @file v0_stage5_homography.cpp
+ * @file v0/stage5_homography.cpp
  * @brief V0 Stage 5 (CPU): RANSAC [R10] + Hartley-normalized 4-pt & all-inlier DLT +
  *        Levenberg-Marquardt nonlinear refinement [R11]. Also exports shared CPU
  *        refinement tail (`refine_homography_inliers_cpu`) and standalone unit-test solver.
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 #include <algorithm>
 #include <cmath>

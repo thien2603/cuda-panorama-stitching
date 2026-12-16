@@ -1,11 +1,11 @@
 /**
- * @file v1_stage3_describe.cu
+ * @file v1/stage3_describe.cu
  * @brief V1 Basic CUDA — Stage 3 (Descriptor Extraction):
  *        Direct 1-thread-per-keypoint 256-bit rotated BRIEF [R7, R8] reading the
  *        sampling pattern from global memory (promoted to __constant__ memory in V2).
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 namespace v1 {
 namespace {

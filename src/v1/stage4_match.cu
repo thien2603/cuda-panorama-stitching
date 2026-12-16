@@ -1,10 +1,10 @@
 /**
- * @file v1_stage4_match.cu
+ * @file v1/stage4_match.cu
  * @brief V1 Stage 4 (CUDA): Brute-force 256-bit Hamming matching (__popc) [R7, R14]
  *        + Lowe's ratio test [R9], 1 thread per keypoint in Image A.
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 #include <algorithm>
 

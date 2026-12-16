@@ -248,11 +248,11 @@ def build_binary(exe_path: str, sm_arch: str, skip_build: bool, cpu_only: bool) 
     banner("2. BUILD UNIFIED BINARY (`./stitch`) & CLI CHECK (Section 4.1)")
     os.makedirs(os.path.dirname(exe_path) or ".", exist_ok=True)
 
-    cu_files = sorted(glob.glob(os.path.join("src", "*.cu")))
-    cpp_files = sorted(glob.glob(os.path.join("src", "*.cpp")))
+    cu_files = sorted(glob.glob(os.path.join("src", "*.cu")) + glob.glob(os.path.join("src", "v*", "*.cu")))
+    cpp_files = sorted(glob.glob(os.path.join("src", "*.cpp")) + glob.glob(os.path.join("src", "v*", "*.cpp")))
 
-    print(f"  Discovered .cu  files ({len(cu_files)}): {[os.path.basename(f) for f in cu_files]}")
-    print(f"  Discovered .cpp files ({len(cpp_files)}): {[os.path.basename(f) for f in cpp_files]}")
+    print(f"  Discovered .cu  files ({len(cu_files)}): {[os.path.relpath(f, 'src') for f in cu_files]}")
+    print(f"  Discovered .cpp files ({len(cpp_files)}): {[os.path.relpath(f, 'src') for f in cpp_files]}")
 
     if not skip_build:
         if not cpu_only and shutil.which("nvcc"):
@@ -843,11 +843,17 @@ def audit_submission(notebook_path: str) -> bool:
             overall_ok = False
 
     # 7.1 Source code versions check (Section 3: V0, V1, and >=2 optimized versions)
-    cu_files = sorted(os.path.basename(f) for f in glob.glob(os.path.join("src", "*.cu")))
-    cpp_files = sorted(os.path.basename(f) for f in glob.glob(os.path.join("src", "*.cpp")))
+    cu_files = sorted(
+        os.path.relpath(f, "src")
+        for f in glob.glob(os.path.join("src", "*.cu")) + glob.glob(os.path.join("src", "v*", "*.cu"))
+    )
+    cpp_files = sorted(
+        os.path.relpath(f, "src")
+        for f in glob.glob(os.path.join("src", "*.cpp")) + glob.glob(os.path.join("src", "v*", "*.cpp"))
+    )
     ver_nums = set()
     for fname in cu_files + cpp_files:
-        for m in re.finditer(r"v(\d+)", fname, re.IGNORECASE):
+        for m in re.finditer(r"(?:^|[\\/])v(\d+)(?:[\\/]|_)", fname, re.IGNORECASE):
             ver_nums.add(int(m.group(1)))
     if {0, 1, 2, 3}.issubset(ver_nums):
         record("PASS", f"Source contains >=4 versions (detected: {sorted('V'+str(x) for x in ver_nums)})")

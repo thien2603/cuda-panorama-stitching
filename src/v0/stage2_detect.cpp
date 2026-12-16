@@ -1,11 +1,11 @@
 /**
- * @file v0_stage2_detect.cpp
+ * @file v0/stage2_detect.cpp
  * @brief V0 Stage 2 (CPU): Verbatim OpenCV FAST-9 corner test [R4], 5x5 Harris corner
  *        response [R5], 3x3 NMS, 8x5 grid-stratified Top-K, and Intensity Centroid
  *        orientation [R6, R8].
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 #include "opencv_fast_cpu.h"
 
 #include <algorithm>

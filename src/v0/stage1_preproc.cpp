@@ -1,10 +1,10 @@
 /**
- * @file v0_stage1_preproc.cpp
+ * @file v0/stage1_preproc.cpp
  * @brief V0 Stage 1 (CPU): ITU-R BT.601 grayscale [R1], separable 7x7 Gaussian blur [R3],
  *        and multi-scale bilinear image pyramid [R2, R3, R8].
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 #include <algorithm>
 #include <cmath>

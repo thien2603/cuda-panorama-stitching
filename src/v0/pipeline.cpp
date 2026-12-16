@@ -1,9 +1,9 @@
 /**
- * @file v0_pipeline.cpp
+ * @file v0/pipeline.cpp
  * @brief V0 sequential CPU pipeline coordinator (Stages 1-6) and .feat binary I/O.
  */
 
-#include "v0_internal.h"
+#include "internal.h"
 
 #include <cstring>
 #include <fstream>

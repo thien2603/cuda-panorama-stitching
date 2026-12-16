@@ -1,10 +1,10 @@
 /**
- * @file v1_stage6_warp_blend.cu
+ * @file v1/stage6_warp_blend.cu
  * @brief V1 Stage 6 (CUDA): Canvas bounds check, GPU overlap RGB gain compensation [R12],
  *        inverse bilinear warping, and analytic edge feathering [R3, R12, R14].
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 #include <algorithm>
 #include <cmath>

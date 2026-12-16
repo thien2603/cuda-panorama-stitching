@@ -1,9 +1,9 @@
 /**
- * @file v1_pipeline.cu
+ * @file v1/pipeline.cu
  * @brief V1 CUDA pipeline coordinator (Stages 1-6) and version registry hooks.
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 #include <vector>
 

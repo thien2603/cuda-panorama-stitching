@@ -1,11 +1,11 @@
 /**
- * @file v1_stage5_homography.cu
+ * @file v1/stage5_homography.cu
  * @brief V1 Stage 5 (CUDA): Parallel RANSAC [R10] (1 thread/hypothesis, Hartley-normalized
  *        4-pt DLT [R11]), linear global-memory scan for best hypothesis, and shared CPU
  *        all-inlier DLT + LM refinement.
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 #include <cmath>
 #include <random>

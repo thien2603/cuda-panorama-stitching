@@ -1,5 +1,5 @@
 /**
- * @file v1_stage1_preproc.cu
+ * @file v1/stage1_preproc.cu
  * @brief V1 Basic CUDA — Stage 1 (Preprocessing):
  *        Direct 1-thread-per-pixel GPU parallelization of V0 Stage 1 using global memory only.
  *          - rgb_to_gray_v1         : 2D 16x16, ITU-R BT.601 luma [R1]
@@ -8,7 +8,7 @@
  *          - downsample_bilinear_v1 : 2D 16x16, half-pixel bilinear downsampling [R2, R3]
  */
 
-#include "v1_internal.cuh"
+#include "internal.cuh"
 
 #include <algorithm>
 #include <cmath>

@@ -1,6 +1,6 @@
 # References — CSC14120 Panorama Stitching (Group 12)
 
-Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh (Stages 1–6) và kỹ thuật song song hóa GPU/CUDA được sử dụng trong đồ án. Mọi hàm/kernel trong `src/v0_orb_stitch.cpp`, `src/front_v1.cu`, `src/back_v1.cu` đều ánh xạ trực tiếp tới mã trích dẫn `[R1]`–`[R16]` dưới đây và **không tùy biến tham số/hằng số theo tập ảnh**.
+Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh (Stages 1–6) và kỹ thuật song song hóa GPU/CUDA được sử dụng trong đồ án. Mọi hàm/kernel trong `src/v0/*`, `src/v1/*` đều ánh xạ trực tiếp tới mã trích dẫn `[R1]`–`[R17]` dưới đây và **không tùy biến tham số/hằng số theo tập ảnh**.
 
 ---
 
@@ -25,7 +25,7 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
     - Bản mở rộng IEEE TPAMI (arXiv): https://arxiv.org/abs/0810.2434
     - **CPU (`src/opencv_fast_cpu.h`) — nguyên văn `makeOffsets` & `cornerScore<16>`:** https://github.com/opencv/opencv/blob/4.x/modules/features2d/src/fast_score.cpp
     - **CUDA (`src/opencv_fast_cuda.cuh`) — nguyên văn `c_table`, `diffType`, `calcMask`, `isKeyPoint` & khối nạp 16 pixel:** https://github.com/opencv/opencv_contrib/blob/4.x/modules/cudafeatures2d/src/cuda/fast.cu
-  - *Áp dụng (Stage 2 — `v0_stage2_detect.cpp` & `v1_stage2_detect.cu`):* Bộ phát hiện góc FAST-9 trên vòng tròn Bresenham bán kính 3 (16 pixel), dùng nguyên văn mã nguồn BSD từ OpenCV cho cả CPU lẫn CUDA (không sửa bất kỳ dòng nào bên trong khối trích dẫn).
+  - *Áp dụng (Stage 2 — `src/v0/stage2_detect.cpp` & `src/v1/stage2_detect.cu`):* Bộ phát hiện góc FAST-9 trên vòng tròn Bresenham bán kính 3 (16 pixel), dùng nguyên văn mã nguồn BSD từ OpenCV cho cả CPU lẫn CUDA (không sửa bất kỳ dòng nào bên trong khối trích dẫn).
 
 - **[R5] C. Harris and M. Stephens (1988).** *"A Combined Corner and Edge Detector."* Proceedings of the 4th Alvey Vision Conference, pp. 147–151. DOI: `10.5244/C.2.23`.
   - *Áp dụng (Stage 2 — `fast9_harris_v1`):* Điểm góc Harris trên cửa sổ $5\times 5$ từ ma trận đạo hàm cấu trúc $M = \sum (\nabla I)(\nabla I)^T$ với phản hồi $R = \det(M) - k \cdot (\operatorname{tr}(M))^2$ ($k = 0.04$).

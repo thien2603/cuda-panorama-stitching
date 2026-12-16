@@ -10,7 +10,7 @@
  *   ./stitch --unit-test-ransac
  *
  * Compiles with both nvcc (on CUDA systems / Google Colab) and host g++ (for V0 CPU
- * builds via `g++ -O3 -std=c++11 -Isrc -x c++ src/main.cu -x none src/v0_*.cpp -o build/stitch`).
+ * builds via `g++ -O3 -std=c++11 -Isrc -x c++ src/main.cu -x none src/v0/*.cpp -o build/stitch`).
  * Image I/O uses pure C++ binary PPM (P6) with zero external image libraries.
  */
 
