@@ -19,7 +19,13 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
     - Chương 7.1 (*Points and Patches*) & Chương 8.2 (*Image Stitching*): Đường ống phát hiện đặc trưng, ước lượng homography, biến đổi ảnh ngược (*inverse warping*) và hòa trộn biên (*feather blending*).
 
 - **[R4] E. Rosten and T. Drummond (2006).** *"Machine Learning for High-Speed Corner Detection."* Proceedings of the 9th European Conference on Computer Vision (ECCV 2006), LNCS 3951, pp. 430–443. DOI: `10.1007/11744023_34`.
-  - *Áp dụng (Stage 2 — `fast9_harris_v1`):* Bộ phát hiện góc FAST-9 trên vòng tròn Bresenham bán kính 3 (16 pixel), gồm bước loại nhanh 4 hướng chính (vị trí 0, 4, 8, 12) và kiểm tra 9 pixel liên tiếp sáng hơn hoặc tối hơn tâm một ngưỡng $t$.
+  - *Link xem trực tiếp & mã nguồn OpenCV sao chép nguyên văn (BSD License):*
+    - PDF bài báo gốc (xem Figure 1 — vòng tròn 16 pixel bán kính 3): https://www.edwardrosten.com/work/rosten_2006_machine.pdf
+    - Trang chủ FAST của tác giả Edward Rosten: https://www.edwardrosten.com/work/fast.html
+    - Bản mở rộng IEEE TPAMI (arXiv): https://arxiv.org/abs/0810.2434
+    - **CPU (`src/opencv_fast_cpu.h`) — nguyên văn `makeOffsets` & `cornerScore<16>`:** https://github.com/opencv/opencv/blob/4.x/modules/features2d/src/fast_score.cpp
+    - **CUDA (`src/opencv_fast_cuda.cuh`) — nguyên văn `c_table`, `diffType`, `calcMask`, `isKeyPoint` & khối nạp 16 pixel:** https://github.com/opencv/opencv_contrib/blob/4.x/modules/cudafeatures2d/src/cuda/fast.cu
+  - *Áp dụng (Stage 2 — `v0_stage2_detect.cpp` & `v1_stage2_detect.cu`):* Bộ phát hiện góc FAST-9 trên vòng tròn Bresenham bán kính 3 (16 pixel), dùng nguyên văn mã nguồn BSD từ OpenCV cho cả CPU lẫn CUDA (không sửa bất kỳ dòng nào bên trong khối trích dẫn).
 
 - **[R5] C. Harris and M. Stephens (1988).** *"A Combined Corner and Edge Detector."* Proceedings of the 4th Alvey Vision Conference, pp. 147–151. DOI: `10.5244/C.2.23`.
   - *Áp dụng (Stage 2 — `fast9_harris_v1`):* Điểm góc Harris trên cửa sổ $5\times 5$ từ ma trận đạo hàm cấu trúc $M = \sum (\nabla I)(\nabla I)^T$ với phản hồi $R = \det(M) - k \cdot (\operatorname{tr}(M))^2$ ($k = 0.04$).

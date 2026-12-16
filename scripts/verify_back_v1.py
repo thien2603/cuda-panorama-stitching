@@ -16,6 +16,7 @@ Usage on Google Colab:
 """
 
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -83,11 +84,11 @@ def main():
     arch = args.arch or detect_sm_arch()
 
     if not args.skip_build:
+        cu_files = sorted(glob.glob(os.path.join("src", "*.cu")))
+        cpp_files = sorted(glob.glob(os.path.join("src", "*.cpp")))
         cmd = [
             "nvcc", "-O3", "-std=c++17", f"-arch={arch}", "-Isrc",
-            "src/main.cu", "src/v0_orb_stitch.cpp", "src/back_v1.cu", "src/stb_impl.cpp",
-            "-o", exe,
-        ]
+        ] + cu_files + cpp_files + ["-o", exe]
         print("Building:", " ".join(cmd))
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode != 0:

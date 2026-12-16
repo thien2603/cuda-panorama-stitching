@@ -216,8 +216,7 @@ inline void download_features(const DeviceFeatures& d, FeatureSet& h, double* ou
 
 // ============================================================================
 // GPU Front-end / Back-end Plugin Registry for V1..V4
-// Allows Person 1 (src/front_vN.cu) and Person 2 (src/back_vN.cu) to compile
-// and test independently without link-time coupling or edits to main.cu.
+// Allows each CUDA version to register cleanly without modifying main.cu.
 // ============================================================================
 
 typedef void (*FrontGpuFn)(const ImageRGB& img, const StitchConfig& cfg,
