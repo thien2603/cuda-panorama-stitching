@@ -2,7 +2,7 @@
  * @file v4/internal.cuh
  * @brief V4 Pipeline & System-Level Optimization:
  *        - Persistent CachedWorkspace (DeviceBuffer<T>::reserve) for Front & Back stages,
- *          adapted from front_v1_v3.cu to eliminate per-run cudaMalloc/cudaFree overhead [R14]
+ *          eliminating per-run cudaMalloc/cudaFree overhead
  *        - Dual CUDA stream slots (slot 0 for Image A, slot 1 for Image B)
  *        - Zero-redundant-upload RGB: Stage 6 directly reuses resident d_rgb uploaded in Stage 1
  *        - Keeps all V2 (memory hierarchy) and V3 (algorithmic parallelism) kernels intact.
@@ -15,7 +15,7 @@
 
 namespace v4 {
 
-// Growing RAII GPU buffer: allocates once during warm-up and reuses across runs [R14]
+// Growing RAII GPU buffer: allocates once during warm-up and reuses across runs
 template <typename T>
 struct DeviceBuffer {
     T* ptr = nullptr;
@@ -70,7 +70,7 @@ struct FrontSlotV4 {
 // Back-end persistent GPU workspace (Stages 4, 5, 6)
 struct BackWorkspaceV4 {
     // Stage 4
-    DeviceBuffer<v1::GpuMatchV1> d_matches;
+    DeviceBuffer<helper::GpuMatch> d_matches;
     DeviceBuffer<int> d_match_count;
     // Stage 5
     DeviceBuffer<float> d_ax;

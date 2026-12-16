@@ -2,32 +2,25 @@
  * @file v3/stage2_detect.cu
  * @brief V3 Stage 2 (Algorithmic Parallelism — 100% On-GPU Grid Top-K Selection):
  *        Eliminates V1/V2's D2H candidate transfer, CPU 8x5 Top-K sort, and H2D keypoint upload.
- *        - fast9_harris_v3       : Verbatim OpenCV CUDA FAST-9 [R4] + 5x5 Harris [R5]
+ *        - harris_response_v1    : Pure 5x5 Harris corner response (Harris & Stephens, 1988)
  *        - nms_bin_cells_v3      : 3x3 NMS packing 64-bit key (~float_as_uint(score)<<32 | pos)
  *                                  directly into 40 spatial cells (8x5) with bounds guard
- *        - bitonic_sort_cells_v3 : Batcher Bitonic Sort [R18] per cell (1 block / cell)
- *        - parallel_rank_merge_v3: Binary-search parallel 40-way rank merge (adapted from
- *                                  Tran Danh Thien's front_v1_v3.cu)
+ *        - bitonic_sort_cells_v3 : Batcher Bitonic Sort (1968) per cell (1 block / cell)
+ *        - parallel_rank_merge_v3: Binary-search parallel 40-way rank merge
  *        - canonicalize_level_v3 : Shared-memory bitonic canonical sort per pyramid level
- *        - ic_orientation_v3     : Exact integer Intensity Centroid moments [R6, R8]
+ *        - ic_orientation_v3     : Exact integer Intensity Centroid moments (Rublee et al., 2011)
  */
 
 #include "internal.cuh"
+#include "helper/keypoint_device.cuh"
 
 #include <algorithm>
-#include <cmath>
 #include <vector>
 
 namespace v3 {
 namespace {
 
 constexpr int SORT_THREADS = 256;
-
-inline int next_pow2(int n) {
-    int p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
 
 // 3x3 NMS directly binning into 8x5 cells with 64-bit deterministic sortable key:
 // Upper 32 bits: ~__float_as_uint(score) (descending positive float -> ascending uint32)
@@ -42,35 +35,27 @@ __global__ void nms_bin_cells_v3(
     const int y = blockIdx.y * blockDim.y + threadIdx.y + border;
     if (x >= w - border || y >= h - border) return;
 
-    const float* rm = score_map + (y - 1) * w;
-    const float* r0 = score_map + y * w;
-    const float* rp = score_map + (y + 1) * w;
+    float s = 0.0f;
+    if (!helper::is_nms3x3_max(score_map, w, x, y, s)) return;
 
-    const float s = r0[x];
-    if (s <= 0.0f) return;
+    const int avail_w = w - 2 * border;
+    const int avail_h = h - 2 * border;
+    int gx = ((x - border) * GRID_X) / avail_w;
+    int gy = ((y - border) * GRID_Y) / avail_h;
+    if (gx >= GRID_X) gx = GRID_X - 1;
+    if (gy >= GRID_Y) gy = GRID_Y - 1;
+    const int cell = gy * GRID_X + gx;
 
-    if (s > rm[x - 1] && s > rm[x] && s > rm[x + 1] &&
-        s > r0[x - 1] && s >= r0[x + 1] &&
-        s >= rp[x - 1] && s >= rp[x] && s >= rp[x + 1]) {
-        const int avail_w = w - 2 * border;
-        const int avail_h = h - 2 * border;
-        int gx = ((x - border) * GRID_X) / avail_w;
-        int gy = ((y - border) * GRID_Y) / avail_h;
-        if (gx >= GRID_X) gx = GRID_X - 1;
-        if (gy >= GRID_Y) gy = GRID_Y - 1;
-        const int cell = gy * GRID_X + gx;
-
-        const int slot = atomicAdd(&cell_sizes[cell], 1);
-        if (slot < cell_cap) {
-            const uint32_t pos = static_cast<uint32_t>(y * w + x);
-            const uint64_t key = (static_cast<uint64_t>(~__float_as_uint(s)) << 32) |
-                                 static_cast<uint64_t>(pos);
-            cell_keys[static_cast<size_t>(cell) * cell_cap + slot] = key;
-        }
+    const int slot = atomicAdd(&cell_sizes[cell], 1);
+    if (slot < cell_cap) {
+        const uint32_t pos = static_cast<uint32_t>(y * w + x);
+        const uint64_t key = (static_cast<uint64_t>(~__float_as_uint(s)) << 32) |
+                             static_cast<uint64_t>(pos);
+        cell_keys[static_cast<size_t>(cell) * cell_cap + slot] = key;
     }
 }
 
-// Textbook Batcher (1968) Bitonic Sort over a single block [R18]
+// Textbook Batcher (1968) Bitonic Sort over a single block
 __device__ void bitonic_sort_block(uint64_t* keys, int n) {
     if (n <= 1) return;
     int length = 1;
@@ -149,7 +134,7 @@ __device__ __forceinline__ int count_before_sorted(
     return lo - begin;
 }
 
-// Parallel 40-way binary-search rank merge (adapted from front_v1_v3.cu)
+// Parallel 40-way binary-search rank merge:
 // Pass 0 ranks primary per-cell quotas; Pass 1 ranks overflow refill elements.
 __global__ void parallel_rank_merge_v3(
     const LevelSpecV3* __restrict__ levels,
@@ -163,7 +148,7 @@ __global__ void parallel_rank_merge_v3(
     const int limit = level_offsets[l + 1] - level_offsets[l];
     if (limit <= 0) return;
 
-    const int per_cell = max(1, (lvl.quota + NUM_CELLS - 1) / NUM_CELLS);
+    const int per_cell = max(1, helper::div_up(lvl.quota, NUM_CELLS));
     const int* sizes = cell_sizes + l * NUM_CELLS;
     const uint64_t* lists = cell_keys + static_cast<size_t>(lvl.key_offset);
 
@@ -220,7 +205,7 @@ __global__ void canonicalize_level_v3(
     }
 }
 
-// Exact integer Intensity Centroid orientation [R6, R8] + SoA feature scatter
+// Exact integer Intensity Centroid orientation + SoA feature scatter
 __global__ void ic_orientation_scatter_v3(
     const LevelSpecV3* __restrict__ levels,
     const uint64_t* __restrict__ selected,
@@ -240,27 +225,13 @@ __global__ void ic_orientation_scatter_v3(
     const int x = static_cast<int>(pos % static_cast<uint32_t>(lvl.w));
     const int y = static_cast<int>(pos / static_cast<uint32_t>(lvl.w));
 
-    const uint8_t* smooth = lvl.smooth;
-    const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
-    int m10 = 0;
-    int m01 = 0;
-    for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
-        const uint8_t* row = smooth + (y + dy) * lvl.w;
-        const int max_dx = static_cast<int>(sqrtf(static_cast<float>(r2 - dy * dy)));
-        for (int dx = -max_dx; dx <= max_dx; ++dx) {
-            const int val = static_cast<int>(row[x + dx]);
-            m10 += dx * val;
-            m01 += dy * val;
-        }
-    }
-
     out_lx[i] = static_cast<float>(x);
     out_ly[i] = static_cast<float>(y);
     out.x[i] = static_cast<float>(x) * lvl.scale;
     out.y[i] = static_cast<float>(y) * lvl.scale;
     out.score[i] = __uint_as_float(~static_cast<uint32_t>(key >> 32));
     out.level[i] = l;
-    out.angle[i] = static_cast<float>(atan2(static_cast<double>(m01), static_cast<double>(m10)));
+    out.angle[i] = helper::compute_ic_angle(lvl.smooth, lvl.w, x, y);
 }
 
 }  // namespace
@@ -271,12 +242,9 @@ void build_level_specs(const int* w, const int* h, const float* scale,
                        std::vector<LevelSpecV3>& out_specs,
                        size_t& out_total_key_slots) {
     out_specs.resize(static_cast<size_t>(num_levels));
-    double total_area = 0.0;
-    for (int l = 0; l < num_levels; ++l) {
-        total_area += static_cast<double>(w[l]) * h[l];
-    }
+    std::vector<int> quotas;
+    helper::compute_level_quotas(w, h, num_levels, cfg.max_keypoints, quotas);
 
-    int assigned = 0;
     size_t key_off = 0;
     for (int l = 0; l < num_levels; ++l) {
         LevelSpecV3& sp = out_specs[l];
@@ -285,18 +253,13 @@ void build_level_specs(const int* w, const int* h, const float* scale,
         sp.scale = scale[l];
         sp.raw = d_raw[l];
         sp.smooth = d_smooth[l];
-        const double frac = (static_cast<double>(w[l]) * h[l]) / total_area;
-        sp.quota = std::max(10, static_cast<int>(std::round(cfg.max_keypoints * frac)));
-        assigned += sp.quota;
+        sp.quota = quotas[l];
 
         // 3x3 NMS keeps at most 1 survivor per 2x2 block inside each 8x5 cell
-        const int max_per_cell = ((w[l] + 15) / 16) * ((h[l] + 9) / 10);
-        sp.cell_cap = std::max(64, next_pow2(max_per_cell));
+        const int max_per_cell = helper::div_up(w[l], 16) * helper::div_up(h[l], 10);
+        sp.cell_cap = std::max(64, helper::next_pow2(max_per_cell));
         sp.key_offset = static_cast<int>(key_off);
         key_off += static_cast<size_t>(NUM_CELLS) * static_cast<size_t>(sp.cell_cap);
-    }
-    if (num_levels > 0) {
-        out_specs[0].quota += (cfg.max_keypoints - assigned);
     }
     out_total_key_slots = key_off;
 }
@@ -351,10 +314,10 @@ void launch_stage2_on_device(
 
         const int avail_w = w - 2 * border;
         const int avail_h = h - 2 * border;
-        const dim3 grid_inner((avail_w + 15) / 16, (avail_h + 15) / 16);
+        const dim3 grid_inner(helper::div_up(avail_w, 16), helper::div_up(avail_h, 16));
 
-        v1::launch_fast9_harris_v1(
-            h_levels[l].raw, d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k, stream);
+        v1::launch_harris_response_v1(
+            h_levels[l].raw, d_score_map, w, h, border, cfg.harris_k, stream);
 
         nms_bin_cells_v3<<<grid_inner, block2d, 0, stream>>>(
             d_score_map, w, h, border,
@@ -375,11 +338,11 @@ void launch_stage2_on_device(
         d_levels, d_cell_keys, d_cell_sizes, d_level_offsets, d_selected);
     CUDA_CHECK(cudaGetLastError());
 
-    const size_t canon_smem = static_cast<size_t>(next_pow2(std::max(1, max_quota))) * sizeof(uint64_t);
+    const size_t canon_smem = static_cast<size_t>(helper::next_pow2(std::max(1, max_quota))) * sizeof(uint64_t);
     canonicalize_level_v3<<<L, SORT_THREADS, canon_smem, stream>>>(d_selected, d_level_offsets);
     CUDA_CHECK(cudaGetLastError());
 
-    const dim3 orient_grid((max_quota + 127) / 128, L);
+    const dim3 orient_grid(helper::div_up(max_quota, 128), L);
     ic_orientation_scatter_v3<<<orient_grid, 128, 0, stream>>>(
         d_levels, d_selected, d_level_offsets, out, d_lx, d_ly);
     CUDA_CHECK(cudaGetLastError());
@@ -394,7 +357,7 @@ void launch_stage2_on_device(
     out.n = h_total;
 }
 
-void run_stage2_detect(const StitchConfig& cfg, const v1::PyramidGpuV1& pyr,
+void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t) {
     d_lx = nullptr;
@@ -410,26 +373,18 @@ void run_stage2_detect(const StitchConfig& cfg, const v1::PyramidGpuV1& pyr,
     const size_t l0_pixels = static_cast<size_t>(pyr.w[0]) * static_cast<size_t>(pyr.h[0]);
     const size_t cap_kps = static_cast<size_t>(std::max(1, cfg.max_keypoints));
 
-    // Allocate DeviceFeatures + level-local coords sized to max_keypoints (exact count read back as 1 int)
-    CUDA_CHECK(cudaMalloc(&out.x,     cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.y,     cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.score, cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.angle, cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.level, cap_kps * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&out.desc,  cap_kps * 8u * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_lx,      cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_ly,      cap_kps * sizeof(float)));
+    helper::alloc_device_features(out, cap_kps);
+    CUDA_CHECK(cudaMalloc(&d_lx, cap_kps * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ly, cap_kps * sizeof(float)));
 
     // Pack all 6 Stage-2 temporary arrays into 1 single 256B-aligned scratch allocation
-    // to prevent WDDM cudaMalloc latency from masking the on-GPU Top-K kernel speedup
-    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
     const size_t off_levels   = 0u;
-    const size_t off_score    = off_levels   + align256(static_cast<size_t>(L) * sizeof(LevelSpecV3));
-    const size_t off_keys     = off_score    + align256(l0_pixels * sizeof(float));
-    const size_t off_sizes    = off_keys     + align256(total_key_slots * sizeof(uint64_t));
-    const size_t off_offsets  = off_sizes    + align256(static_cast<size_t>(L) * NUM_CELLS * sizeof(int));
-    const size_t off_selected = off_offsets  + align256(static_cast<size_t>(L + 1) * sizeof(int));
-    const size_t total_scratch = off_selected + align256(cap_kps * sizeof(uint64_t));
+    const size_t off_score    = off_levels   + helper::align256(static_cast<size_t>(L) * sizeof(LevelSpecV3));
+    const size_t off_keys     = off_score    + helper::align256(l0_pixels * sizeof(float));
+    const size_t off_sizes    = off_keys     + helper::align256(total_key_slots * sizeof(uint64_t));
+    const size_t off_offsets  = off_sizes    + helper::align256(static_cast<size_t>(L) * NUM_CELLS * sizeof(int));
+    const size_t off_selected = off_offsets  + helper::align256(static_cast<size_t>(L + 1) * sizeof(int));
+    const size_t total_scratch = off_selected + helper::align256(cap_kps * sizeof(uint64_t));
 
     uint8_t* d_scratch = nullptr;
     CUDA_CHECK(cudaMalloc(&d_scratch, total_scratch));

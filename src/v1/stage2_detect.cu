@@ -2,18 +2,17 @@
  * @file v1/stage2_detect.cu
  * @brief V1 Basic CUDA — Stage 2 (Keypoint Detection):
  *        Direct 1-thread-per-unit GPU parallelization of V0 Stage 2 using global memory only.
- *          - fast9_harris_v1   : 2D 16x16, verbatim OpenCV CUDA FAST-9 [R4] + Harris 5x5 [R5]
- *          - nms3x3_compact_v1 : 2D 16x16, 3x3 NMS + global atomicAdd compaction [R14]
- *          - 8x5 Grid-stratified Top-K + canonical sort (matches V0 deterministically)
- *          - ic_orientation_v1 : 1D 128, 1 thread/keypoint, r=15 Intensity Centroid [R6, R8]
+ *          - harris_response_v1 : 2D 16x16, pure 5x5 Harris corner response (Harris & Stephens, 1988)
+ *          - nms3x3_compact_v1  : 2D 16x16, 3x3 NMS + global atomicAdd compaction
+ *          - 8x5 Grid-stratified Top-K + canonical sort on CPU (matches V0 deterministically)
+ *          - ic_orientation_v1  : 1D 128, 1 thread/keypoint, r=15 Intensity Centroid
  */
 
 #include "internal.cuh"
-#include "opencv_fast_cuda.cuh"
+#include "helper/keypoint_device.cuh"
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <vector>
 
 namespace v1 {
@@ -27,39 +26,40 @@ inline double host_ms(HostClock::time_point t0, HostClock::time_point t1) {
 
 __device__ __forceinline__ float harris_score_5x5_dev(
     const uint8_t* __restrict__ img, int w, int x, int y, float harris_k) {
-    float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+    int sxx = 0, syy = 0, sxy = 0;
     for (int dy = -2; dy <= 2; ++dy) {
         const uint8_t* r_prev = img + (y + dy - 1) * w;
         const uint8_t* r_curr = img + (y + dy) * w;
         const uint8_t* r_next = img + (y + dy + 1) * w;
         for (int dx = -2; dx <= 2; ++dx) {
             const int xx = x + dx;
-            const float ix = 0.5f * (static_cast<float>(r_curr[xx + 1]) - static_cast<float>(r_curr[xx - 1]));
-            const float iy = 0.5f * (static_cast<float>(r_next[xx]) - static_cast<float>(r_prev[xx]));
-            sxx += ix * ix;
-            syy += iy * iy;
-            sxy += ix * iy;
+            const int dix = static_cast<int>(r_curr[xx + 1]) - static_cast<int>(r_curr[xx - 1]);
+            const int diy = static_cast<int>(r_next[xx]) - static_cast<int>(r_prev[xx]);
+            sxx += dix * dix;
+            syy += diy * diy;
+            sxy += dix * diy;
         }
     }
-    const float det = sxx * syy - sxy * sxy;
-    const float tr = sxx + syy;
-    return det - harris_k * tr * tr;
+    const int64_t det_i = static_cast<int64_t>(sxx) * syy - static_cast<int64_t>(sxy) * sxy;
+    const int64_t tr_i  = static_cast<int64_t>(sxx) + syy;
+    const double det_d  = static_cast<double>(det_i);
+    const double tr2_d  = static_cast<double>(tr_i * tr_i);
+    const double k_tr2  = __dmul_rn(static_cast<double>(harris_k), tr2_d);
+    return static_cast<float>(__dmul_rn(0.0625, __dsub_rn(det_d, k_tr2)));
 }
 
-__global__ void fast9_harris_v1(
+__global__ void harris_response_v1(
     const uint8_t* __restrict__ raw,
     float* __restrict__ score_map,
-    int w, int h, int border, int fast_thresh, float harris_k) {
+    int w, int h, int border, float harris_k) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
     float score = 0.0f;
     if (x >= border && x < w - border && y >= border && y < h - border) {
-        if (opencv_fast9_is_corner_dev(raw, w, x, y, fast_thresh)) {
-            const float r = harris_score_5x5_dev(raw, w, x, y, harris_k);
-            if (r > 0.0f) score = r;
-        }
+        const float r = harris_score_5x5_dev(raw, w, x, y, harris_k);
+        if (r > 0.0f) score = r;
     }
     score_map[y * w + x] = score;
 }
@@ -74,27 +74,19 @@ __global__ void nms3x3_compact_v1(
     const int y = blockIdx.y * blockDim.y + threadIdx.y + border;
     if (x >= w - border || y >= h - border) return;
 
-    const float* rm = score_map + (y - 1) * w;
-    const float* r0 = score_map + y * w;
-    const float* rp = score_map + (y + 1) * w;
+    float s = 0.0f;
+    if (!helper::is_nms3x3_max(score_map, w, x, y, s)) return;
 
-    const float s = r0[x];
-    if (s <= 0.0f) return;
-
-    if (s > rm[x - 1] && s > rm[x] && s > rm[x + 1] &&
-        s > r0[x - 1] && s >= r0[x + 1] &&
-        s >= rp[x - 1] && s >= rp[x] && s >= rp[x + 1]) {
-        const int idx = atomicAdd(out_count, 1);
-        if (idx < max_cands) {
-            out_cands[idx].lx = static_cast<int16_t>(x);
-            out_cands[idx].ly = static_cast<int16_t>(y);
-            out_cands[idx].score = s;
-        }
+    const int idx = atomicAdd(out_count, 1);
+    if (idx < max_cands) {
+        out_cands[idx].lx = static_cast<int16_t>(x);
+        out_cands[idx].ly = static_cast<int16_t>(y);
+        out_cands[idx].score = s;
     }
 }
 
 __global__ void ic_orientation_v1(
-    PyramidMetaV1 pyr,
+    helper::PyramidMeta pyr,
     const float* __restrict__ kp_lx,
     const float* __restrict__ kp_ly,
     const int* __restrict__ kp_level,
@@ -104,39 +96,24 @@ __global__ void ic_orientation_v1(
     if (i >= n_kps) return;
 
     const int lvl = kp_level[i];
-    const uint8_t* smooth = pyr.smooth[lvl];
-    const int w = pyr.w[lvl];
-    const int cx = static_cast<int>(kp_lx[i]);
-    const int cy = static_cast<int>(kp_ly[i]);
-
-    const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
-    float m10 = 0.0f;
-    float m01 = 0.0f;
-    for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
-        const uint8_t* row = smooth + (cy + dy) * w;
-        const int max_dx = static_cast<int>(sqrtf(static_cast<float>(r2 - dy * dy)));
-        for (int dx = -max_dx; dx <= max_dx; ++dx) {
-            const float val = static_cast<float>(row[cx + dx]);
-            m10 += static_cast<float>(dx) * val;
-            m01 += static_cast<float>(dy) * val;
-        }
-    }
-    out_angle[i] = atan2f(m01, m10);
+    out_angle[i] = helper::compute_ic_angle(
+        pyr.smooth[lvl], pyr.w[lvl],
+        static_cast<int>(kp_lx[i]), static_cast<int>(kp_ly[i]));
 }
 
 }  // namespace
 
-void launch_fast9_harris_v1(const uint8_t* d_raw, float* d_score_map,
-                            int w, int h, int border, int fast_thresh,
-                            float harris_k, cudaStream_t stream) {
+void launch_harris_response_v1(const uint8_t* d_raw, float* d_score_map,
+                               int w, int h, int border,
+                               float harris_k, cudaStream_t stream) {
     const dim3 block(16, 16);
-    const dim3 grid((w + 15) / 16, (h + 15) / 16);
-    fast9_harris_v1<<<grid, block, 0, stream>>>(
-        d_raw, d_score_map, w, h, border, fast_thresh, harris_k);
+    const dim3 grid(helper::div_up(w, 16), helper::div_up(h, 16));
+    harris_response_v1<<<grid, block, 0, stream>>>(
+        d_raw, d_score_map, w, h, border, harris_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
+void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t) {
     d_lx = nullptr;
@@ -144,18 +121,8 @@ void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
     const int L = pyr.num_levels;
     if (L <= 0) return;
 
-    double total_area = 0.0;
-    for (int l = 0; l < L; ++l) {
-        total_area += static_cast<double>(pyr.w[l]) * pyr.h[l];
-    }
-    std::vector<int> level_quota(L, 0);
-    int assigned = 0;
-    for (int l = 0; l < L; ++l) {
-        const double frac = (static_cast<double>(pyr.w[l]) * pyr.h[l]) / total_area;
-        level_quota[l] = std::max(10, static_cast<int>(std::round(cfg.max_keypoints * frac)));
-        assigned += level_quota[l];
-    }
-    level_quota[0] += (cfg.max_keypoints - assigned);
+    std::vector<int> level_quota;
+    helper::compute_level_quotas(pyr.w, pyr.h, L, cfg.max_keypoints, level_quota);
 
     const int border = cfg.border_margin;
     const int grid_x = 8;
@@ -164,7 +131,8 @@ void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
     const dim3 block(16, 16);
 
     const size_t l0_pixels = static_cast<size_t>(pyr.w[0]) * static_cast<size_t>(pyr.h[0]);
-    const int max_cands = static_cast<int>(std::min<size_t>(l0_pixels, 250000u));
+    // 3x3 NMS keeps at most 1 survivor per 2x2 block (exact mathematical upper bound)
+    const int max_cands = ((pyr.w[0] + 1) / 2) * ((pyr.h[0] + 1) / 2);
 
     float* d_score_map = nullptr;
     GpuCandidateV1* d_cands = nullptr;
@@ -197,16 +165,12 @@ void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
 
         const int avail_w = w - 2 * border;
         const int avail_h = h - 2 * border;
-        const dim3 grid_full((w + 15) / 16, (h + 15) / 16);
-        const dim3 grid_inner((avail_w + 15) / 16, (avail_h + 15) / 16);
+        const dim3 grid_inner(helper::div_up(avail_w, 16), helper::div_up(avail_h, 16));
 
         CUDA_CHECK(cudaMemset(d_cand_count, 0, sizeof(int)));
 
         timer.start();
-        fast9_harris_v1<<<grid_full, block>>>(
-            pyr.d_raw[l], d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k);
-        CUDA_CHECK(cudaGetLastError());
-
+        launch_harris_response_v1(pyr.d_raw[l], d_score_map, w, h, border, cfg.harris_k, nullptr);
         nms3x3_compact_v1<<<grid_inner, block>>>(
             d_score_map, w, h, border, d_cands, d_cand_count, max_cands);
         CUDA_CHECK(cudaGetLastError());
@@ -246,7 +210,7 @@ void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
         }
 
         const int quota = level_quota[l];
-        const int per_cell = std::max(1, (quota + num_cells - 1) / num_cells);
+        const int per_cell = std::max(1, helper::div_up(quota, num_cells));
         std::vector<Keypoint> level_kept;
         std::vector<Keypoint> overflow;
         level_kept.reserve(static_cast<size_t>(quota));
@@ -306,26 +270,22 @@ void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
             hlevel[i] = selected_kps[i].level;
         }
 
-        CUDA_CHECK(cudaMalloc(&out.x,     static_cast<size_t>(n_kps) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&out.y,     static_cast<size_t>(n_kps) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&out.score, static_cast<size_t>(n_kps) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&out.angle, static_cast<size_t>(n_kps) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&out.level, static_cast<size_t>(n_kps) * sizeof(int)));
-        CUDA_CHECK(cudaMalloc(&out.desc,  static_cast<size_t>(n_kps) * 8u * sizeof(uint32_t)));
-        CUDA_CHECK(cudaMalloc(&d_lx,      static_cast<size_t>(n_kps) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_ly,      static_cast<size_t>(n_kps) * sizeof(float)));
+        const size_t n_sz = static_cast<size_t>(n_kps);
+        helper::alloc_device_features(out, n_sz);
+        CUDA_CHECK(cudaMalloc(&d_lx, n_sz * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ly, n_sz * sizeof(float)));
 
         timer.start();
-        CUDA_CHECK(cudaMemcpy(out.x,     hx.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(out.y,     hy.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(out.score, hscore.data(), static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(out.level, hlevel.data(), static_cast<size_t>(n_kps) * sizeof(int),   cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_lx,      hlx.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_ly,      hly.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.x,     hx.data(),     n_sz * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.y,     hy.data(),     n_sz * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.score, hscore.data(), n_sz * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.level, hlevel.data(), n_sz * sizeof(int),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lx,      hlx.data(),    n_sz * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ly,      hly.data(),    n_sz * sizeof(float), cudaMemcpyHostToDevice));
         h2d_ms += static_cast<double>(timer.stop());
 
         const int block1d = 128;
-        const int grid1d = (n_kps + block1d - 1) / block1d;
+        const int grid1d = helper::div_up(n_kps, block1d);
         timer.start();
         ic_orientation_v1<<<grid1d, block1d>>>(
             pyr.make_meta(), d_lx, d_ly, out.level, out.angle, n_kps);

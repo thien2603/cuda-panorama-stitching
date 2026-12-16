@@ -1,18 +1,17 @@
 /**
  * @file v4/pipeline.cu
  * @brief V4 CUDA Pipeline & System-Level Optimization coordinator:
- *        - Reuses persistent GPU workspaces across warm-up and timed runs (eliminating
- *          ~94 ms of per-run cudaMalloc/cudaFree at 4K) [R14]
+ *        - Reuses persistent GPU workspaces across warm-up and timed runs
  *        - Uses 2 front-end workspace slots for dual CUDA streams (sA, sB)
- *        - Reuses resident GPU RGB buffers from Stage 1 directly in Stage 6 (zero duplicate
- *          H2D upload of 25-50 MB RGB image data)
- *        - Runs the exact same V2 (S1, S6) and V3 (S2, S5) kernels for 0.000 px V0 parity.
+ *        - Reuses resident GPU RGB buffers from Stage 1 directly in Stage 6 (zero duplicate H2D)
+ *        - Runs the exact same V2 (S4, S6) and V3 (S2, S5) kernels for 0.000 px V0 parity.
  */
 
 #include "internal.cuh"
+#include "helper/pipeline_common.cuh"
+#include "helper/warp_blend.cuh"
 
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <vector>
 
@@ -96,26 +95,13 @@ void front_v4(const ImageRGB& img, const StitchConfig& cfg,
     v4::PipelineCacheV4& cache = v4::get_pipeline_cache();
     v4::FrontSlotV4& slot = v4::select_front_slot(cache, img);
 
-    const int L = std::min(std::max(1, cfg.num_levels), v1::MAX_PYR_LEVELS);
-    int w[v1::MAX_PYR_LEVELS] = {0};
-    int h[v1::MAX_PYR_LEVELS] = {0};
-    float scale[v1::MAX_PYR_LEVELS] = {1.0f};
-    size_t offsets[v1::MAX_PYR_LEVELS] = {0};
-
-    w[0] = img.width;
-    h[0] = img.height;
-    scale[0] = 1.0f;
-    size_t total_pyr_pixels = static_cast<size_t>(w[0]) * static_cast<size_t>(h[0]);
-
-    double inv_scale = 1.0;
-    for (int l = 1; l < L; ++l) {
-        inv_scale /= static_cast<double>(cfg.scale_factor);
-        w[l] = std::max(64, static_cast<int>(std::round(img.width * inv_scale)));
-        h[l] = std::max(48, static_cast<int>(std::round(img.height * inv_scale)));
-        scale[l] = static_cast<float>(img.width) / static_cast<float>(w[l]);
-        offsets[l] = total_pyr_pixels;
-        total_pyr_pixels += static_cast<size_t>(w[l]) * static_cast<size_t>(h[l]);
-    }
+    int L = 0;
+    int w[helper::MAX_PYR_LEVELS] = {0};
+    int h[helper::MAX_PYR_LEVELS] = {0};
+    float scale[helper::MAX_PYR_LEVELS] = {1.0f};
+    size_t offsets[helper::MAX_PYR_LEVELS] = {0};
+    const size_t total_pyr_pixels = helper::compute_pyramid_geometry(
+        img.width, img.height, cfg, L, w, h, scale, offsets);
 
     const size_t l0_pixels = static_cast<size_t>(w[0]) * static_cast<size_t>(h[0]);
     const size_t cap_kps = static_cast<size_t>(std::max(1, cfg.max_keypoints));
@@ -133,8 +119,8 @@ void front_v4(const ImageRGB& img, const StitchConfig& cfg,
     slot.d_lx.reserve(cap_kps);
     slot.d_ly.reserve(cap_kps);
 
-    uint8_t* d_raw_ptrs[v1::MAX_PYR_LEVELS] = {nullptr};
-    uint8_t* d_smooth_ptrs[v1::MAX_PYR_LEVELS] = {nullptr};
+    uint8_t* d_raw_ptrs[helper::MAX_PYR_LEVELS] = {nullptr};
+    uint8_t* d_smooth_ptrs[helper::MAX_PYR_LEVELS] = {nullptr};
     for (int l = 0; l < L; ++l) {
         d_raw_ptrs[l] = slot.d_raw_flat.ptr + offsets[l];
         d_smooth_ptrs[l] = slot.d_smooth_flat.ptr + offsets[l];
@@ -164,12 +150,7 @@ void front_v4(const ImageRGB& img, const StitchConfig& cfg,
     }
 
     // Allocate caller-owned DeviceFeatures (small: ~200 KB for 4000 kps)
-    CUDA_CHECK(cudaMalloc(&out.x,     cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.y,     cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.score, cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.angle, cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&out.level, cap_kps * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&out.desc,  cap_kps * 8u * sizeof(uint32_t)));
+    helper::alloc_device_features(out, cap_kps);
 
     // Single H2D RGB upload — retained in slot.d_rgb for zero-copy reuse in Stage 6!
     CudaTimer timer;
@@ -195,12 +176,7 @@ void front_v4(const ImageRGB& img, const StitchConfig& cfg,
         s2_ms, s2_h2d_ms, s2_d2h_ms);
 
     // Stage 3: rBRIEF descriptors using cached d_pattern
-    v1::PyramidMetaV1 meta;
-    for (int l = 0; l < v1::MAX_PYR_LEVELS; ++l) {
-        meta.smooth[l] = (l < L) ? d_smooth_ptrs[l] : nullptr;
-        meta.w[l] = (l < L) ? w[l] : 0;
-        meta.h[l] = (l < L) ? h[l] : 0;
-    }
+    const helper::PyramidMeta meta = helper::make_pyramid_meta(d_smooth_ptrs, w, h, L);
     double s3_ms = 0.0;
     v1::launch_stage3_on_device(meta, slot.d_lx.ptr, slot.d_ly.ptr,
                                 slot.d_pattern.ptr, out, stream, s3_ms);
@@ -226,7 +202,7 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
     v4::BackWorkspaceV4& bws = cache.back;
 
     // Stage 4: V2 shared-memory tiled matching on cached GPU buffers
-    std::vector<v1::GpuMatchV1> h_matches;
+    std::vector<helper::GpuMatch> h_matches;
     double s4_kernel_ms = 0.0, s4_d2h_ms = 0.0;
     if (fa.n > 0 && fb.n >= 2) {
         bws.d_matches.reserve(static_cast<size_t>(fa.n));
@@ -240,75 +216,14 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
     res.timings.d2h_transfer_ms += s4_d2h_ms;
 
     // Stage 5: V3 tree-reduction RANSAC on cached GPU buffers
-    std::vector<float> ax(h_matches.size()), ay(h_matches.size());
-    std::vector<float> bx(h_matches.size()), by(h_matches.size());
-    for (size_t i = 0; i < h_matches.size(); ++i) {
-        ax[i] = h_matches[i].ax;
-        ay[i] = h_matches[i].ay;
-        bx[i] = h_matches[i].bx;
-        by[i] = h_matches[i].by;
-    }
+    const bool h_ok = helper::run_stage5_and_record(
+        img_a.width, h_matches, cfg, res, v4::run_stage5_v4);
 
-    const float scaled_thresh = cfg.base_ransac_thresh * (static_cast<float>(img_a.width) / 1280.0f);
-    double s5_kernel_ms = 0.0, s5_h2d_ms = 0.0, s5_d2h_ms = 0.0, s5_refine_ms = 0.0;
-    const bool h_ok = v4::run_stage5_v4(
-        ax, ay, bx, by, cfg.ransac_iterations, scaled_thresh, cfg.ransac_seed,
-        res.H, res.inliers,
-        &s5_kernel_ms, &s5_h2d_ms, &s5_d2h_ms, &s5_refine_ms);
-
-    res.timings.stage5_homography_ms = s5_kernel_ms + s5_refine_ms;
-    res.timings.stage5_cpu_refine_ms = s5_refine_ms;
-    res.timings.h2d_transfer_ms += s5_h2d_ms;
-    res.timings.d2h_transfer_ms += s5_d2h_ms;
-    res.timings.total_kernel_ms += s5_kernel_ms;
-
-    // Stage 6: Canvas bounds + V2 texture warp/blend reusing resident GPU RGB buffers!
+    // Stage 6: Canvas bounds + V2 texture warp/blend reusing resident GPU RGB buffers
     double H_inv[9];
-    bool bounds_ok = false;
-    int off_x = 0, off_y = 0, out_w = 0, out_h = 0;
-
-    if (h_ok && res.inliers >= 6 && invert_3x3(res.H, H_inv)) {
-        const double corners_b[4][2] = {
-            {0.0, 0.0},
-            {static_cast<double>(img_b.width - 1), 0.0},
-            {static_cast<double>(img_b.width - 1), static_cast<double>(img_b.height - 1)},
-            {0.0, static_cast<double>(img_b.height - 1)},
-        };
-        double min_x = 0.0, min_y = 0.0;
-        double max_x = static_cast<double>(img_a.width - 1);
-        double max_y = static_cast<double>(img_a.height - 1);
-        bool all_front = true;
-        for (int i = 0; i < 4; ++i) {
-            double px, py, pw;
-            project_point(res.H, corners_b[i][0], corners_b[i][1], px, py, pw);
-            if (pw <= 0.05) {
-                all_front = false;
-                break;
-            }
-            min_x = std::min(min_x, px);
-            min_y = std::min(min_y, py);
-            max_x = std::max(max_x, px);
-            max_y = std::max(max_y, py);
-        }
-        if (all_front) {
-            off_x = static_cast<int>(std::floor(min_x));
-            off_y = static_cast<int>(std::floor(min_y));
-            out_w = static_cast<int>(std::ceil(max_x)) - off_x + 1;
-            out_h = static_cast<int>(std::ceil(max_y)) - off_y + 1;
-            const int max_allowed_w = 3 * (img_a.width + img_b.width);
-            const int max_allowed_h = 3 * std::max(img_a.height, img_b.height);
-            if (out_w > 0 && out_h > 0 && out_w <= max_allowed_w && out_h <= max_allowed_h) {
-                bounds_ok = true;
-            }
-        }
-    }
-
-    if (!bounds_ok) {
-        res.panorama = img_a;
-        res.success = false;
-        res.message = h_ok ? "Degenerate homography or canvas out of bounds"
-                           : "Insufficient inliers for homography";
-        res.timings.stage6_warp_blend_ms = 0.0;
+    helper::CanvasBounds cb;
+    if (!helper::compute_panorama_canvas(img_a, img_b, h_ok, res, H_inv, cb)) {
+        helper::fail_stage6_canvas(img_a, h_ok, res);
         return;
     }
 
@@ -334,7 +249,7 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
         d_img_b = bws.d_fallback_b.ptr;
     }
 
-    const size_t bytes_out = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u;
+    const size_t bytes_out = static_cast<size_t>(cb.out_w) * static_cast<size_t>(cb.out_h) * 3u;
     bws.d_accum.reserve(7u);
     bws.d_out_pano.reserve(bytes_out);
 
@@ -342,11 +257,11 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
     v2::launch_stage6_on_device(
         d_img_a, img_a.width, img_a.height,
         d_img_b, img_b.width, img_b.height,
-        H_inv, off_x, off_y, out_w, out_h, cfg.enable_gain_comp,
+        H_inv, cb.off_x, cb.off_y, cb.out_w, cb.out_h, cfg.enable_gain_comp,
         bws.d_accum.ptr, bws.d_out_pano.ptr, nullptr, s6_kernel_ms, s6_d2h_ms);
 
-    res.panorama.width = out_w;
-    res.panorama.height = out_h;
+    res.panorama.width = cb.out_w;
+    res.panorama.height = cb.out_h;
     res.panorama.data.resize(bytes_out);
     timer.start();
     CUDA_CHECK(cudaMemcpy(res.panorama.data.data(), bws.d_out_pano.ptr, bytes_out,

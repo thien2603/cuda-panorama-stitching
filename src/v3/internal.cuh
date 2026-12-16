@@ -1,10 +1,10 @@
 /**
  * @file v3/internal.cuh
- * @brief V3 Algorithmic Parallelism Optimization (Stages 2 & 5 only; keeps V2 S1 & S6, V1 S3 & S4).
+ * @brief V3 Algorithmic Parallelism Optimization (Stages 2 & 5 only; keeps V2 S4 & S6, V1 S1 & S3).
  *        - Stage 2: 100% on-GPU 8x5 grid Top-K via 64-bit sortable keys, per-cell Bitonic Sort
- *                   [R18], parallel binary-search rank-merge (adapted from front_v1_v3.cu),
- *                   and shared-memory canonicalize (eliminates D2H/CPU/H2D round-trip).
- *        - Stage 5: Parallel shared-memory tree reduction [R19] replacing V1 serial <<<1,1>>> scan.
+ *                   (Batcher, 1968), parallel binary-search rank-merge, and shared-memory
+ *                   canonicalize (eliminates D2H/CPU/H2D round-trip).
+ *        - Stage 5: Parallel shared-memory tree reduction replacing V1 serial <<<1,1>>> scan.
  */
 
 #ifndef STITCH_V3_INTERNAL_CUH
@@ -30,8 +30,8 @@ struct LevelSpecV3 {
     const uint8_t* smooth;
 };
 
-// Stage 2 (V3): On-GPU FAST-9 + Harris + NMS + Bitonic Sort + Parallel Rank-Merge + IC orientation
-void run_stage2_detect(const StitchConfig& cfg, const v1::PyramidGpuV1& pyr,
+// Stage 2 (V3): On-GPU Harris 5x5 + NMS + Bitonic Sort + Parallel Rank-Merge + IC orientation
+void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t);
 

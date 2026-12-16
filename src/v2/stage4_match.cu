@@ -1,14 +1,12 @@
 /**
  * @file v2/stage4_match.cu
- * @brief V2 Stage 4 (CUDA Memory Hierarchy — Shared-Memory Descriptor Tiling [R14, R15]):
+ * @brief V2 Stage 4 (CUDA Memory Hierarchy — Shared-Memory Descriptor Tiling):
  *        Each 128-thread block cooperatively loads tiles of 128 256-bit descriptors from Image B
  *        into __shared__ memory (4 KB/block) and reuses them across all 128 threads in Image A,
  *        cutting global-memory reads of desc_b by 128x while preserving exact V0 match parity.
  */
 
 #include "internal.cuh"
-
-#include <algorithm>
 
 namespace v2 {
 namespace {
@@ -26,7 +24,7 @@ __global__ void bf_hamming_match_tiled_v2(
     int nb,
     int max_hamming_dist,
     float ratio_threshold,
-    v1::GpuMatchV1* __restrict__ out_matches,
+    helper::GpuMatch* __restrict__ out_matches,
     int* __restrict__ out_count) {
     __shared__ uint32_t s_desc_b[TILE_B][8];
 
@@ -79,15 +77,7 @@ __global__ void bf_hamming_match_tiled_v2(
         best_d <= max_hamming_dist &&
         static_cast<float>(best_d) < ratio_threshold * static_cast<float>(second_d)) {
         const int slot = atomicAdd(out_count, 1);
-        v1::GpuMatchV1 m;
-        m.idx_a = i;
-        m.idx_b = best_j;
-        m.dist = best_d;
-        m.ax = xa[i];
-        m.ay = ya[i];
-        m.bx = xb[best_j];
-        m.by = yb[best_j];
-        out_matches[slot] = m;
+        out_matches[slot] = {i, best_j, best_d, xa[i], ya[i], xb[best_j], yb[best_j]};
     }
 }
 
@@ -95,9 +85,9 @@ __global__ void bf_hamming_match_tiled_v2(
 
 void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
                              const StitchConfig& cfg,
-                             v1::GpuMatchV1* d_matches, int* d_match_count,
+                             helper::GpuMatch* d_matches, int* d_match_count,
                              cudaStream_t stream,
-                             std::vector<v1::GpuMatchV1>& out_matches,
+                             std::vector<helper::GpuMatch>& out_matches,
                              double& out_kernel_ms, double& out_d2h_ms) {
     out_matches.clear();
     out_kernel_ms = 0.0;
@@ -107,7 +97,7 @@ void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
     CUDA_CHECK(cudaMemsetAsync(d_match_count, 0, sizeof(int), stream));
 
     CudaTimer timer;
-    const int grid_s4 = (fa.n + TILE_B - 1) / TILE_B;
+    const int grid_s4 = helper::div_up(fa.n, TILE_B);
     timer.start(stream);
     bf_hamming_match_tiled_v2<<<grid_s4, TILE_B, 0, stream>>>(
         fa.desc, fa.x, fa.y, fa.n,
@@ -117,50 +107,13 @@ void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
     CUDA_CHECK(cudaGetLastError());
     out_kernel_ms = static_cast<double>(timer.stop(stream));
 
-    int h_count = 0;
-    timer.start(stream);
-    CUDA_CHECK(cudaMemcpyAsync(&h_count, d_match_count, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream));
-    out_d2h_ms += static_cast<double>(timer.stop(stream));
-
-    if (h_count > 0) {
-        out_matches.resize(static_cast<size_t>(h_count));
-        timer.start(stream);
-        CUDA_CHECK(cudaMemcpyAsync(
-            out_matches.data(), d_matches,
-            static_cast<size_t>(h_count) * sizeof(v1::GpuMatchV1),
-            cudaMemcpyDeviceToHost, stream));
-        out_d2h_ms += static_cast<double>(timer.stop(stream));
-    }
-
-    std::sort(out_matches.begin(), out_matches.end(),
-              [](const v1::GpuMatchV1& a, const v1::GpuMatchV1& b) {
-                  return a.idx_a < b.idx_a;
-              });
+    helper::download_and_sort_matches(d_matches, d_match_count, stream, out_matches, out_d2h_ms);
 }
 
 void run_stage4_match(const DeviceFeatures& fa, const DeviceFeatures& fb,
-                      const StitchConfig& cfg, std::vector<v1::GpuMatchV1>& out_matches,
+                      const StitchConfig& cfg, std::vector<helper::GpuMatch>& out_matches,
                       StageTimings& t) {
-    out_matches.clear();
-    double s4_kernel_ms = 0.0, s4_d2h_ms = 0.0;
-
-    if (fa.n > 0 && fb.n >= 2) {
-        v1::GpuMatchV1* d_matches = nullptr;
-        int* d_match_count = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_matches, static_cast<size_t>(fa.n) * sizeof(v1::GpuMatchV1)));
-        CUDA_CHECK(cudaMalloc(&d_match_count, sizeof(int)));
-
-        v2::launch_stage4_on_device(fa, fb, cfg, d_matches, d_match_count, nullptr,
-                                    out_matches, s4_kernel_ms, s4_d2h_ms);
-
-        CUDA_CHECK(cudaFree(d_matches));
-        CUDA_CHECK(cudaFree(d_match_count));
-    }
-
-    t.stage4_match_ms = s4_kernel_ms;
-    t.total_kernel_ms += s4_kernel_ms;
-    t.d2h_transfer_ms += s4_d2h_ms;
+    helper::run_match_with_temp_buffers(fa, fb, cfg, out_matches, t, v2::launch_stage4_on_device);
 }
 
 }  // namespace v2

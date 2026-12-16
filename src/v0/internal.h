@@ -37,7 +37,7 @@ struct PyramidLevel {
 void build_pyramid(const ImageRGB& img, const StitchConfig& cfg,
                    std::vector<PyramidLevel>& pyr);
 
-// Stage 2: FAST-9 (verbatim OpenCV) + Harris 5x5 + 3x3 NMS + 8x5 Top-K + IC orientation
+// Stage 2: Pure 5x5 Harris corner response + 3x3 NMS + 8x5 Top-K + IC orientation
 void detect_keypoints(const std::vector<PyramidLevel>& pyr, const StitchConfig& cfg,
                       std::vector<Keypoint>& out_kps);
 

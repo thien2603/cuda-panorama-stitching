@@ -105,7 +105,6 @@ inline void sort_feature_set(FeatureSet& fs) {
 struct StitchConfig {
     int num_levels = 6;
     float scale_factor = 1.2f;
-    int fast_threshold = 14;
     int max_keypoints = 4000;
     int border_margin = 18;
     float harris_k = 0.04f;

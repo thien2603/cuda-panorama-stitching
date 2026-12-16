@@ -22,8 +22,8 @@ void compute_descriptors(
         const int w = lvl.w;
         const int h = lvl.h;
 
-        const float ca = std::cos(kp.angle);
-        const float sa = std::sin(kp.angle);
+        const float ca = static_cast<float>(std::cos(static_cast<double>(kp.angle)));
+        const float sa = static_cast<float>(std::sin(static_cast<double>(kp.angle)));
         const float cx = kp.lx;
         const float cy = kp.ly;
 

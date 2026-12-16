@@ -1,12 +1,11 @@
 /**
  * @file v0/stage2_detect.cpp
- * @brief V0 Stage 2 (CPU): Verbatim OpenCV FAST-9 corner test [R4], 5x5 Harris corner
- *        response [R5], 3x3 NMS, 8x5 grid-stratified Top-K, and Intensity Centroid
- *        orientation [R6, R8].
+ * @brief V0 Stage 2 (CPU): Pure 5x5 Harris corner response (Harris & Stephens, 1988),
+ *        3x3 NMS, 8x5 grid-stratified Top-K, and Intensity Centroid orientation
+ *        (Rublee et al., 2011).
  */
 
 #include "internal.h"
-#include "opencv_fast_cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,41 +14,44 @@ namespace v0 {
 namespace {
 
 inline float harris_score_5x5(const uint8_t* img, int w, int x, int y, float harris_k) {
-    // 5x5 structure tensor Harris response R = det(M) - k * tr(M)^2 [R5]
-    float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+    // 5x5 structure tensor Harris response R = det(M) - k * tr(M)^2 (Harris & Stephens, 1988).
+    // Factoring 0.5 out of central differences gives exact integer sums and 0.5^4 = 0.0625.
+    int sxx = 0, syy = 0, sxy = 0;
     for (int dy = -2; dy <= 2; ++dy) {
         const uint8_t* r_prev = img + (y + dy - 1) * w;
         const uint8_t* r_curr = img + (y + dy) * w;
         const uint8_t* r_next = img + (y + dy + 1) * w;
         for (int dx = -2; dx <= 2; ++dx) {
             const int xx = x + dx;
-            const float ix = 0.5f * (static_cast<float>(r_curr[xx + 1]) - static_cast<float>(r_curr[xx - 1]));
-            const float iy = 0.5f * (static_cast<float>(r_next[xx]) - static_cast<float>(r_prev[xx]));
-            sxx += ix * ix;
-            syy += iy * iy;
-            sxy += ix * iy;
+            const int dix = static_cast<int>(r_curr[xx + 1]) - static_cast<int>(r_curr[xx - 1]);
+            const int diy = static_cast<int>(r_next[xx]) - static_cast<int>(r_prev[xx]);
+            sxx += dix * dix;
+            syy += diy * diy;
+            sxy += dix * diy;
         }
     }
-    const float det = sxx * syy - sxy * sxy;
-    const float tr = sxx + syy;
-    return det - harris_k * tr * tr;
+    const int64_t det_i = static_cast<int64_t>(sxx) * syy - static_cast<int64_t>(sxy) * sxy;
+    const int64_t tr_i  = static_cast<int64_t>(sxx) + syy;
+    const double det_d  = static_cast<double>(det_i);
+    const double tr2_d  = static_cast<double>(tr_i * tr_i);
+    return static_cast<float>(0.0625 * (det_d - static_cast<double>(harris_k) * tr2_d));
 }
 
 inline float compute_ic_angle(const uint8_t* smooth, int w, int x, int y) {
-    // Intensity centroid moments over circular ORB patch (radius = 15 -> 31x31) [R6, R8]
+    // Intensity centroid moments over circular ORB patch (radius = 15 -> 31x31) (Rublee et al., 2011)
     const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
-    float m10 = 0.0f;
-    float m01 = 0.0f;
+    int m10 = 0;
+    int m01 = 0;
     for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
         const uint8_t* row = smooth + (y + dy) * w;
         const int max_dx = static_cast<int>(std::sqrt(static_cast<float>(r2 - dy * dy)));
         for (int dx = -max_dx; dx <= max_dx; ++dx) {
-            const float val = static_cast<float>(row[x + dx]);
-            m10 += static_cast<float>(dx) * val;
-            m01 += static_cast<float>(dy) * val;
+            const int val = static_cast<int>(row[x + dx]);
+            m10 += dx * val;
+            m01 += dy * val;
         }
     }
-    return std::atan2(m01, m10);
+    return static_cast<float>(std::atan2(static_cast<double>(m01), static_cast<double>(m10)));
 }
 
 }  // namespace
@@ -94,22 +96,15 @@ void detect_keypoints(
         const int h = pyr[l].h;
         if (w <= 2 * border + 4 || h <= 2 * border + 4) continue;
 
-        // Precompute OpenCV 16-pixel Bresenham circle offsets for this row stride [R4]
-        int fast_offsets[25];
-        cv::makeOffsets(fast_offsets, w, 16);
-
         score_map.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
         const uint8_t* raw = pyr[l].raw.data();
 
-        // Pass 1: Verbatim OpenCV FAST-9 corner test + 5x5 Harris score
+        // Pass 1: Pure 5x5 Harris corner response R = det(M) - k * tr(M)^2
         for (int y = border; y < h - border; ++y) {
-            const uint8_t* row = raw + y * w;
             for (int x = border; x < w - border; ++x) {
-                if (cv::cornerScore<16>(row + x, fast_offsets, cfg.fast_threshold) >= cfg.fast_threshold) {
-                    const float r = harris_score_5x5(raw, w, x, y, cfg.harris_k);
-                    if (r > 0.0f) {
-                        score_map[y * w + x] = r;
-                    }
+                const float r = harris_score_5x5(raw, w, x, y, cfg.harris_k);
+                if (r > 0.0f) {
+                    score_map[y * w + x] = r;
                 }
             }
         }

@@ -1,29 +1,16 @@
 /**
  * @file v1/stage6_warp_blend.cu
- * @brief V1 Stage 6 (CUDA): Canvas bounds check, GPU overlap RGB gain compensation [R12],
- *        inverse bilinear warping, and analytic edge feathering [R3, R12, R14].
+ * @brief V1 Stage 6 (CUDA): Canvas bounds validation, GPU global-atomic RGB gain
+ *        compensation (Brown & Lowe, 2007), inverse bilinear warping, and edge feathering.
  */
 
 #include "internal.cuh"
-
-#include <algorithm>
-#include <cmath>
+#include "helper/warp_blend.cuh"
 
 namespace v1 {
 namespace {
 
-__device__ inline float d_clamp_f(float v, float lo, float hi) {
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
-}
-
-__device__ inline float d_edge_feather_weight(float x, float y, int w, int h) {
-    const float wx = fminf(x + 1.0f, static_cast<float>(w) - x) / (0.5f * static_cast<float>(w));
-    const float wy = fminf(y + 1.0f, static_cast<float>(h) - y) / (0.5f * static_cast<float>(h));
-    const float weight = fminf(wx, wy);
-    return d_clamp_f(weight, 1e-4f, 1.0f);
-}
-
-// Straightforward global-memory atomic accumulation (block/warp reduction reserved for V3)
+// Straightforward global-memory atomic accumulation (block privatization in V2)
 __global__ void gain_comp_v1(
     const uint8_t* __restrict__ img_a, int wa, int ha,
     const uint8_t* __restrict__ img_b, int wb, int hb,
@@ -114,7 +101,7 @@ __global__ void warp_blend_v1(
     for (int c = 0; c < 3; ++c) {
         const float v0 = img_b[i00 + c] + fx * (static_cast<float>(img_b[i10 + c]) - img_b[i00 + c]);
         const float v1 = img_b[i01 + c] + fx * (static_cast<float>(img_b[i11 + c]) - img_b[i01 + c]);
-        cb[c] = d_clamp_f((v0 + fy * (v1 - v0)) * gains[c], 0.0f, 255.0f);
+        cb[c] = helper::clamp_f((v0 + fy * (v1 - v0)) * gains[c], 0.0f, 255.0f);
     }
 
     if (!in_a) {
@@ -122,15 +109,15 @@ __global__ void warp_blend_v1(
         out_pano[io + 1] = static_cast<uint8_t>(cb[1] + 0.5f);
         out_pano[io + 2] = static_cast<uint8_t>(cb[2] + 0.5f);
     } else {
-        const float w_a = d_edge_feather_weight(static_cast<float>(ax), static_cast<float>(ay), wa, ha);
-        const float w_b = d_edge_feather_weight(static_cast<float>(bx), static_cast<float>(by), wb, hb);
+        const float w_a = helper::edge_feather_weight(static_cast<float>(ax), static_cast<float>(ay), wa, ha);
+        const float w_b = helper::edge_feather_weight(static_cast<float>(bx), static_cast<float>(by), wb, hb);
         const float inv_sum = 1.0f / (w_a + w_b);
         const size_t ia = (static_cast<size_t>(ay) * wa + ax) * 3u;
         for (int c = 0; c < 3; ++c) {
             const float ca_val = static_cast<float>(img_a[ia + c]);
             const float blended = (w_a * ca_val + w_b * cb[c]) * inv_sum;
             const int iv = static_cast<int>(blended + 0.5f);
-            out_pano[io + c] = static_cast<uint8_t>(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+            out_pano[io + c] = static_cast<uint8_t>(helper::clamp_i(iv, 0, 255));
         }
     }
 }
@@ -140,57 +127,15 @@ __global__ void warp_blend_v1(
 void run_stage6_warp_blend(const ImageRGB& img_a, const ImageRGB& img_b,
                            bool h_ok, const StitchConfig& cfg, StitchResult& res) {
     double H_inv[9];
-    bool bounds_ok = false;
-    int off_x = 0, off_y = 0, out_w = 0, out_h = 0;
-
-    if (h_ok && res.inliers >= 6 && invert_3x3(res.H, H_inv)) {
-        const double corners_b[4][2] = {
-            {0.0, 0.0},
-            {static_cast<double>(img_b.width - 1), 0.0},
-            {static_cast<double>(img_b.width - 1), static_cast<double>(img_b.height - 1)},
-            {0.0, static_cast<double>(img_b.height - 1)},
-        };
-        double min_x = 0.0, min_y = 0.0;
-        double max_x = static_cast<double>(img_a.width - 1);
-        double max_y = static_cast<double>(img_a.height - 1);
-        bool all_front = true;
-        for (int i = 0; i < 4; ++i) {
-            double px, py, pw;
-            project_point(res.H, corners_b[i][0], corners_b[i][1], px, py, pw);
-            if (pw <= 0.05) {
-                all_front = false;
-                break;
-            }
-            min_x = std::min(min_x, px);
-            min_y = std::min(min_y, py);
-            max_x = std::max(max_x, px);
-            max_y = std::max(max_y, py);
-        }
-        if (all_front) {
-            off_x = static_cast<int>(std::floor(min_x));
-            off_y = static_cast<int>(std::floor(min_y));
-            out_w = static_cast<int>(std::ceil(max_x)) - off_x + 1;
-            out_h = static_cast<int>(std::ceil(max_y)) - off_y + 1;
-            const int max_allowed_w = 3 * (img_a.width + img_b.width);
-            const int max_allowed_h = 3 * std::max(img_a.height, img_b.height);
-            if (out_w > 0 && out_h > 0 && out_w <= max_allowed_w && out_h <= max_allowed_h) {
-                bounds_ok = true;
-            }
-        }
-    }
-
-    if (!bounds_ok) {
-        res.panorama = img_a;
-        res.success = false;
-        res.message = h_ok ? "Degenerate homography or canvas out of bounds"
-                           : "Insufficient inliers for homography";
-        res.timings.stage6_warp_blend_ms = 0.0;
+    helper::CanvasBounds cb;
+    if (!helper::compute_panorama_canvas(img_a, img_b, h_ok, res, H_inv, cb)) {
+        helper::fail_stage6_canvas(img_a, h_ok, res);
         return;
     }
 
     const size_t bytes_a = img_a.data.size();
     const size_t bytes_b = img_b.data.size();
-    const size_t bytes_out = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u;
+    const size_t bytes_out = static_cast<size_t>(cb.out_w) * static_cast<size_t>(cb.out_h) * 3u;
 
     uint8_t *d_img_a = nullptr, *d_img_b = nullptr, *d_out = nullptr;
     double* d_H_inv = nullptr;
@@ -214,10 +159,10 @@ void run_stage6_warp_blend(const ImageRGB& img_a, const ImageRGB& img_b,
         CUDA_CHECK(cudaMalloc(&d_accum, 7u * sizeof(unsigned long long)));
         CUDA_CHECK(cudaMemset(d_accum, 0, 7u * sizeof(unsigned long long)));
 
-        const int gw = (img_a.width + 3) / 4;
-        const int gh = (img_a.height + 3) / 4;
+        const int gw = helper::div_up(img_a.width, 4);
+        const int gh = helper::div_up(img_a.height, 4);
         const dim3 block_g(16, 16);
-        const dim3 grid_g((gw + 15) / 16, (gh + 15) / 16);
+        const dim3 grid_g(helper::div_up(gw, 16), helper::div_up(gh, 16));
 
         timer.start();
         gain_comp_v1<<<grid_g, block_g>>>(
@@ -233,31 +178,23 @@ void run_stage6_warp_blend(const ImageRGB& img_a, const ImageRGB& img_b,
         res.timings.d2h_transfer_ms += static_cast<double>(timer.stop());
         CUDA_CHECK(cudaFree(d_accum));
 
-        if (h_accum[6] >= 100ull) {
-            for (int c = 0; c < 3; ++c) {
-                if (h_accum[3 + c] > 0ull) {
-                    const float r = static_cast<float>(static_cast<double>(h_accum[c]) /
-                                                       static_cast<double>(h_accum[3 + c]));
-                    gain[c] = (r < 0.80f) ? 0.80f : ((r > 1.25f) ? 1.25f : r);
-                }
-            }
-        }
+        helper::compute_rgb_gains(h_accum, gain);
     }
 
     const dim3 block_w(16, 16);
-    const dim3 grid_w((out_w + 15) / 16, (out_h + 15) / 16);
+    const dim3 grid_w(helper::div_up(cb.out_w, 16), helper::div_up(cb.out_h, 16));
     timer.start();
     warp_blend_v1<<<grid_w, block_w>>>(
         d_img_a, img_a.width, img_a.height,
         d_img_b, img_b.width, img_b.height,
-        d_H_inv, off_x, off_y, out_w, out_h,
+        d_H_inv, cb.off_x, cb.off_y, cb.out_w, cb.out_h,
         gain[0], gain[1], gain[2],
         d_out);
     CUDA_CHECK(cudaGetLastError());
     s6_kernel_ms += static_cast<double>(timer.stop());
 
-    res.panorama.width = out_w;
-    res.panorama.height = out_h;
+    res.panorama.width = cb.out_w;
+    res.panorama.height = cb.out_h;
     res.panorama.data.resize(bytes_out);
     timer.start();
     CUDA_CHECK(cudaMemcpy(res.panorama.data.data(), d_out, bytes_out, cudaMemcpyDeviceToHost));
