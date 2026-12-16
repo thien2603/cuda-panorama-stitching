@@ -3,7 +3,7 @@
 
 What this script does:
   1. Detects GPU compute capability and builds `build/stitch` with nvcc
-     (`src/*.cu` + `src/v*/*.cu` + `src/v*/*.cpp`, pure C++ PPM P6 I/O).
+     (`src/*.cu` + `src/v*/*.cu` + `src/test/*.cu` + `src/v*/*.cpp`, pure C++ PPM P6 I/O).
   2. Runs `--unit-test-ransac` for V0 (CPU) and V1 (GPU).
   3. Runs V0 (`--version 0 --front 0`) and V1 back-end (`--version 1 --front 0`)
      in the same session across all 15 pairs (4 sites x 3 res + 3 synthetic, .ppm).
@@ -84,8 +84,16 @@ def main():
     arch = args.arch or detect_sm_arch()
 
     if not args.skip_build:
-        cu_files = sorted(glob.glob(os.path.join("src", "*.cu")) + glob.glob(os.path.join("src", "v*", "*.cu")))
-        cpp_files = sorted(glob.glob(os.path.join("src", "*.cpp")) + glob.glob(os.path.join("src", "v*", "*.cpp")))
+        cu_files = sorted(
+            glob.glob(os.path.join("src", "*.cu"))
+            + glob.glob(os.path.join("src", "v*", "*.cu"))
+            + glob.glob(os.path.join("src", "test", "*.cu"))
+        )
+        cpp_files = sorted(
+            glob.glob(os.path.join("src", "*.cpp"))
+            + glob.glob(os.path.join("src", "v*", "*.cpp"))
+            + glob.glob(os.path.join("src", "test", "*.cpp"))
+        )
         cmd = [
             "nvcc", "-O3", "-std=c++17", f"-arch={arch}", "-Isrc",
         ] + cu_files + cpp_files + ["-o", exe]

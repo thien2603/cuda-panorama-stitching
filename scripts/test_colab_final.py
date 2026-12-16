@@ -248,8 +248,16 @@ def build_binary(exe_path: str, sm_arch: str, skip_build: bool, cpu_only: bool) 
     banner("2. BUILD UNIFIED BINARY (`./stitch`) & CLI CHECK (Section 4.1)")
     os.makedirs(os.path.dirname(exe_path) or ".", exist_ok=True)
 
-    cu_files = sorted(glob.glob(os.path.join("src", "*.cu")) + glob.glob(os.path.join("src", "v*", "*.cu")))
-    cpp_files = sorted(glob.glob(os.path.join("src", "*.cpp")) + glob.glob(os.path.join("src", "v*", "*.cpp")))
+    cu_files = sorted(
+        glob.glob(os.path.join("src", "*.cu"))
+        + glob.glob(os.path.join("src", "v*", "*.cu"))
+        + glob.glob(os.path.join("src", "test", "*.cu"))
+    )
+    cpp_files = sorted(
+        glob.glob(os.path.join("src", "*.cpp"))
+        + glob.glob(os.path.join("src", "v*", "*.cpp"))
+        + glob.glob(os.path.join("src", "test", "*.cpp"))
+    )
 
     print(f"  Discovered .cu  files ({len(cu_files)}): {[os.path.relpath(f, 'src') for f in cu_files]}")
     print(f"  Discovered .cpp files ({len(cpp_files)}): {[os.path.relpath(f, 'src') for f in cpp_files]}")
@@ -259,8 +267,8 @@ def build_binary(exe_path: str, sm_arch: str, skip_build: bool, cpu_only: bool) 
             cmd = ["nvcc", "-O3", "-std=c++17", f"-arch={sm_arch}", "-Isrc"] + cu_files + cpp_files + ["-o", exe_path]
         elif shutil.which("g++"):
             print("  [WARN] nvcc not found or --cpu-only set -> falling back to g++ (V0 CPU only).")
-            # Under g++, compile only main.cu (as C++) + cpp files (skip CUDA-only back_v*.cu / front_v*.cu)
-            cmd = ["g++", "-O3", "-std=c++17", "-Isrc", "-x", "c++", "src/main.cu", "-x", "none"] + cpp_files + ["-o", exe_path]
+            test_cu_files = sorted(glob.glob(os.path.join("src", "test", "*.cu")))
+            cmd = ["g++", "-O3", "-std=c++17", "-Isrc", "-x", "c++", "src/main.cu"] + test_cu_files + ["-x", "none"] + cpp_files + ["-o", exe_path]
         else:
             print("  [FAIL] Neither nvcc nor g++ is available in PATH!")
             return False, False

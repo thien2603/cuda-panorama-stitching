@@ -21,7 +21,7 @@ typedef void* cudaStream_t;
 #endif
 
 // ============================================================================
-// V0 Sequential C++11 Entry Points (src/v0_orb_stitch.cpp)
+// V0 Sequential C++11 Entry Points (src/v0/)
 // ============================================================================
 
 /**
