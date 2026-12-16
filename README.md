@@ -14,7 +14,7 @@
   - **External C++ Libraries:** **None** (100% self-authored C++17/CUDA; built-in binary PPM `P6` reader/writer).
 - **Notebook & PPM Conversion (`Group12_Final.ipynb`):**
   - **Python 3.10+** with `numpy`, `pandas`, `matplotlib`, `Pillow` (preinstalled on Google Colab).
-  - **Google Colab:** Clone this repository (or upload `src/` and `Group12_Dataset.zip` to `/content/`), open `Group12_Final.ipynb` on a GPU runtime, and click **Runtime → Run all** (Cell 0 automatically extracts `Group12_Dataset.zip`).
+  - **Google Colab:** Open `Group12_Final.ipynb` on a GPU runtime (e.g., Tesla T4) and click **Runtime → Run all** (Cell 0 automatically clones this public repo and extracts `Group12_Dataset.zip`—no manual file upload needed).
 
 ---
 
