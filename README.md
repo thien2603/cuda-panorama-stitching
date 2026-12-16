@@ -12,9 +12,9 @@
   - **CUDA Toolkit:** CUDA 12.x (`nvcc`).
   - **C++ Compiler:** `g++` with C++17 support (e.g., `g++-12` on Linux / WSL2 / Google Colab).
   - **External C++ Libraries:** **None** (100% self-authored C++17/CUDA; built-in binary PPM `P6` reader/writer).
-- **Notebook & PPM Conversion (`Group12_Final.ipynb`):**
+- **Notebook & PPM Conversion (`Group12_Final_Report_T4.ipynb`):**
   - **Python 3.10+** with `numpy`, `pandas`, `matplotlib`, `Pillow` (preinstalled on Google Colab).
-  - **Google Colab:** Open `Group12_Final.ipynb` on a GPU runtime (e.g., Tesla T4) and click **Runtime → Run all** (Cell 0 automatically clones this public repo and extracts `Group12_Dataset.zip`—no manual file upload needed).
+  - **Google Colab:** Open `Group12_Final_Report_T4.ipynb` on a GPU runtime (Tesla T4) and click **Runtime → Run all** (the setup cells clone this public repo, unzip `Group12_Dataset.zip` and convert the `.jpg` pairs to `.ppm`; no manual file upload needed).
 
 ---
 
@@ -89,7 +89,7 @@ nsys profile --stats=true ./stitch \
 - **GPU timing (`V1`–`V4`):** CUDA events (`cudaEventRecord`, `cudaEventElapsedTime`) per stage and transfer.
 - **CPU timing (`V0`):** `std::chrono::high_resolution_clock`.
 - **Warm-up & Repetition:** 1 excluded warm-up run + `N = 5` timed runs (average and minimum reported); disk I/O excluded.
-- **Fair Comparison:** Run all versions (`V0`–`V4`) on the same GPU in the same Colab session via `Group12_Final.ipynb` (GPU name is printed with every result).
+- **Fair Comparison:** Run all versions (`V0`–`V4`) on the same GPU in the same Colab session via `Group12_Final_Report_T4.ipynb` (GPU name is printed with every result).
 
 ---
 
@@ -128,4 +128,4 @@ nsys profile --stats=true ./stitch \
    End-to-End (excl. disk I/O)           ...        ...   100.00%
    ==================================================================
    ```
-   *(Followed by a single-line JSON record of the same metrics for automated notebook benchmarking; exact GPU timings and speedup tables vs. `V0` and vs. previous version are generated in `Group12_Final.ipynb` on the target Colab GPU.)*
+   *(Followed by a single-line JSON record of the same metrics for automated notebook benchmarking; exact GPU timings and speedup tables vs. `V0` and vs. previous version are generated in `Group12_Final_Report_T4.ipynb` on the target Colab GPU.)*
