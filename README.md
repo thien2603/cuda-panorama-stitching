@@ -24,6 +24,10 @@
 > V3 divergence, V4 fused Stage 1). `--version N` runs front VN + back VN; `--levels` and
 > `--detector` no longer change Stages 1–3. Measurements: `Group12_Kich_ban_V0_V3_T4.md`.
 
+> **Final report notebook:** `Group12_Final_Report_T4.ipynb` (structure of Section 5.2 of the
+> assignment; all outputs saved from a Run-all on Colab Tesla T4). It clones this repository,
+> builds `./stitch` and the Stage 1-3 benchmark `final_s123/s123.cu`, then measures V0-V4.
+
 ## 2. Compilation Commands
 
 All versions (`V0`–`V4`) compile into one binary (`./stitch`):
