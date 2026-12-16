@@ -1,8 +1,11 @@
 /**
  * @file v1_stage2_detect.cu
- * @brief V1 Stage 2 (CUDA): Verbatim OpenCV CUDA FAST-9 [R4], 5x5 Harris score [R5],
- *        3x3 NMS with atomicAdd compaction [R14], deterministic 8x5 Top-K selection,
- *        and GPU Intensity Centroid orientation [R6, R8].
+ * @brief V1 Basic CUDA — Stage 2 (Keypoint Detection):
+ *        Direct 1-thread-per-unit GPU parallelization of V0 Stage 2 using global memory only.
+ *          - fast9_harris_v1   : 2D 16x16, verbatim OpenCV CUDA FAST-9 [R4] + Harris 5x5 [R5]
+ *          - nms3x3_compact_v1 : 2D 16x16, 3x3 NMS + global atomicAdd compaction [R14]
+ *          - 8x5 Grid-stratified Top-K + canonical sort (matches V0 deterministically)
+ *          - ic_orientation_v1 : 1D 128, 1 thread/keypoint, r=15 Intensity Centroid [R6, R8]
  */
 
 #include "v1_internal.cuh"
@@ -25,12 +28,10 @@ inline double host_ms(HostClock::time_point t0, HostClock::time_point t1) {
 __device__ __forceinline__ float harris_score_5x5_dev(
     const uint8_t* __restrict__ img, int w, int x, int y, float harris_k) {
     float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
-    #pragma unroll
     for (int dy = -2; dy <= 2; ++dy) {
         const uint8_t* r_prev = img + (y + dy - 1) * w;
         const uint8_t* r_curr = img + (y + dy) * w;
         const uint8_t* r_next = img + (y + dy + 1) * w;
-        #pragma unroll
         for (int dx = -2; dx <= 2; ++dx) {
             const int xx = x + dx;
             const float ix = 0.5f * (static_cast<float>(r_curr[xx + 1]) - static_cast<float>(r_curr[xx - 1]));
@@ -125,17 +126,22 @@ __global__ void ic_orientation_v1(
 
 }  // namespace
 
-void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
-                       DeviceFeatures& out, cudaStream_t s, StageTimings& t) {
-    const int L = slab.num_levels;
+void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
+                       DeviceFeatures& out, float*& d_lx, float*& d_ly,
+                       StageTimings& t) {
+    d_lx = nullptr;
+    d_ly = nullptr;
+    const int L = pyr.num_levels;
+    if (L <= 0) return;
+
     double total_area = 0.0;
     for (int l = 0; l < L; ++l) {
-        total_area += static_cast<double>(slab.pyr_w[l]) * slab.pyr_h[l];
+        total_area += static_cast<double>(pyr.w[l]) * pyr.h[l];
     }
     std::vector<int> level_quota(L, 0);
     int assigned = 0;
     for (int l = 0; l < L; ++l) {
-        const double frac = (static_cast<double>(slab.pyr_w[l]) * slab.pyr_h[l]) / total_area;
+        const double frac = (static_cast<double>(pyr.w[l]) * pyr.h[l]) / total_area;
         level_quota[l] = std::max(10, static_cast<int>(std::round(cfg.max_keypoints * frac)));
         assigned += level_quota[l];
     }
@@ -145,7 +151,17 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
     const int grid_x = 8;
     const int grid_y = 5;
     const int num_cells = grid_x * grid_y;
-    const dim3 block2d(16, 16);
+    const dim3 block(16, 16);
+
+    const size_t l0_pixels = static_cast<size_t>(pyr.w[0]) * static_cast<size_t>(pyr.h[0]);
+    const int max_cands = static_cast<int>(std::min<size_t>(l0_pixels, 250000u));
+
+    float* d_score_map = nullptr;
+    GpuCandidateV1* d_cands = nullptr;
+    int* d_cand_count = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_score_map, l0_pixels * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cands, static_cast<size_t>(max_cands) * sizeof(GpuCandidateV1)));
+    CUDA_CHECK(cudaMalloc(&d_cand_count, sizeof(int)));
 
     CudaTimer timer;
     double s2_kernel_ms = 0.0;
@@ -165,8 +181,8 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
     };
 
     for (int l = 0; l < L; ++l) {
-        const int w = slab.pyr_w[l];
-        const int h = slab.pyr_h[l];
+        const int w = pyr.w[l];
+        const int h = pyr.h[l];
         if (w <= 2 * border + 4 || h <= 2 * border + 4) continue;
 
         const int avail_w = w - 2 * border;
@@ -174,33 +190,32 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
         const dim3 grid_full((w + 15) / 16, (h + 15) / 16);
         const dim3 grid_inner((avail_w + 15) / 16, (avail_h + 15) / 16);
 
-        CUDA_CHECK(cudaMemsetAsync(slab.d_cand_count, 0, sizeof(int), s));
+        CUDA_CHECK(cudaMemset(d_cand_count, 0, sizeof(int)));
 
-        timer.start(s);
-        fast9_harris_v1<<<grid_full, block2d, 0, s>>>(
-            slab.d_raw[l], slab.d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k);
+        timer.start();
+        fast9_harris_v1<<<grid_full, block>>>(
+            pyr.d_raw[l], d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k);
         CUDA_CHECK(cudaGetLastError());
 
-        nms3x3_compact_v1<<<grid_inner, block2d, 0, s>>>(
-            slab.d_score_map, w, h, border, slab.d_cands, slab.d_cand_count, slab.max_cands);
+        nms3x3_compact_v1<<<grid_inner, block>>>(
+            d_score_map, w, h, border, d_cands, d_cand_count, max_cands);
         CUDA_CHECK(cudaGetLastError());
-        s2_kernel_ms += static_cast<double>(timer.stop(s));
+        s2_kernel_ms += static_cast<double>(timer.stop());
 
         int h_count = 0;
-        timer.start(s);
-        CUDA_CHECK(cudaMemcpyAsync(&h_count, slab.d_cand_count, sizeof(int), cudaMemcpyDeviceToHost, s));
-        d2h_ms += static_cast<double>(timer.stop(s));
+        timer.start();
+        CUDA_CHECK(cudaMemcpy(&h_count, d_cand_count, sizeof(int), cudaMemcpyDeviceToHost));
+        if (h_count > max_cands) h_count = max_cands;
+        if (h_count > 0) {
+            h_cands.resize(static_cast<size_t>(h_count));
+            CUDA_CHECK(cudaMemcpy(
+                h_cands.data(), d_cands,
+                static_cast<size_t>(h_count) * sizeof(GpuCandidateV1),
+                cudaMemcpyDeviceToHost));
+        }
+        d2h_ms += static_cast<double>(timer.stop());
 
         if (h_count <= 0) continue;
-        if (h_count > slab.max_cands) h_count = slab.max_cands;
-
-        h_cands.resize(static_cast<size_t>(h_count));
-        timer.start(s);
-        CUDA_CHECK(cudaMemcpyAsync(
-            h_cands.data(), slab.d_cands,
-            static_cast<size_t>(h_count) * sizeof(GpuCandidateV1),
-            cudaMemcpyDeviceToHost, s));
-        d2h_ms += static_cast<double>(timer.stop(s));
 
         auto t_topk_s = HostClock::now();
         for (int c = 0; c < num_cells; ++c) cells[c].clear();
@@ -213,8 +228,8 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
             Keypoint kp;
             kp.lx = static_cast<float>(x);
             kp.ly = static_cast<float>(y);
-            kp.x = kp.lx * slab.pyr_scale[l];
-            kp.y = kp.ly * slab.pyr_scale[l];
+            kp.x = kp.lx * pyr.scale[l];
+            kp.y = kp.ly * pyr.scale[l];
             kp.score = h_cands[k].score;
             kp.level = l;
             cells[gy * grid_x + gx].push_back(kp);
@@ -252,6 +267,10 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
         s2_host_topk_ms += host_ms(t_topk_s, t_topk_e);
     }
 
+    CUDA_CHECK(cudaFree(d_score_map));
+    CUDA_CHECK(cudaFree(d_cands));
+    CUDA_CHECK(cudaFree(d_cand_count));
+
     auto t_sort_s = HostClock::now();
     std::sort(selected_kps.begin(), selected_kps.end(), [](const Keypoint& a, const Keypoint& b) {
         if (a.level != b.level) return a.level < b.level;
@@ -262,7 +281,7 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
     auto t_sort_e = HostClock::now();
     s2_host_topk_ms += host_ms(t_sort_s, t_sort_e);
 
-    const int n_kps = std::min(static_cast<int>(selected_kps.size()), static_cast<int>(slab.max_kps));
+    const int n_kps = static_cast<int>(selected_kps.size());
     out.n = n_kps;
 
     if (n_kps > 0) {
@@ -283,23 +302,25 @@ void run_stage2_detect(const StitchConfig& cfg, const FrontSlabV1& slab,
         CUDA_CHECK(cudaMalloc(&out.angle, static_cast<size_t>(n_kps) * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&out.level, static_cast<size_t>(n_kps) * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&out.desc,  static_cast<size_t>(n_kps) * 8u * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_lx,      static_cast<size_t>(n_kps) * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ly,      static_cast<size_t>(n_kps) * sizeof(float)));
 
-        timer.start(s);
-        CUDA_CHECK(cudaMemcpyAsync(out.x,     hx.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(out.y,     hy.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(out.score, hscore.data(), static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(out.level, hlevel.data(), static_cast<size_t>(n_kps) * sizeof(int),   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(slab.d_lx, hlx.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(slab.d_ly, hly.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice, s));
-        h2d_ms += static_cast<double>(timer.stop(s));
+        timer.start();
+        CUDA_CHECK(cudaMemcpy(out.x,     hx.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.y,     hy.data(),     static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.score, hscore.data(), static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(out.level, hlevel.data(), static_cast<size_t>(n_kps) * sizeof(int),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lx,      hlx.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ly,      hly.data(),    static_cast<size_t>(n_kps) * sizeof(float), cudaMemcpyHostToDevice));
+        h2d_ms += static_cast<double>(timer.stop());
 
         const int block1d = 128;
         const int grid1d = (n_kps + block1d - 1) / block1d;
-        timer.start(s);
-        ic_orientation_v1<<<grid1d, block1d, 0, s>>>(
-            slab.make_meta(), slab.d_lx, slab.d_ly, out.level, out.angle, n_kps);
+        timer.start();
+        ic_orientation_v1<<<grid1d, block1d>>>(
+            pyr.make_meta(), d_lx, d_ly, out.level, out.angle, n_kps);
         CUDA_CHECK(cudaGetLastError());
-        s2_kernel_ms += static_cast<double>(timer.stop(s));
+        s2_kernel_ms += static_cast<double>(timer.stop());
     }
 
     t.stage2_detect_ms += (s2_kernel_ms + s2_host_topk_ms);

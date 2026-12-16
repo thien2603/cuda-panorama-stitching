@@ -8,17 +8,21 @@
 #include <vector>
 
 void front_v1(const ImageRGB& img, const StitchConfig& cfg,
-              DeviceFeatures& out, cudaStream_t s, StageTimings& t) {
+              DeviceFeatures& out, cudaStream_t /*s*/, StageTimings& t) {
     free_device_features(out);
     out.width = img.width;
     out.height = img.height;
     if (img.empty()) return;
 
-    v1::FrontSlabV1 slab;
-    v1::run_stage1_preproc(img, cfg, slab, s, t);
-    v1::run_stage2_detect(cfg, slab, out, s, t);
-    v1::run_stage3_describe(slab, out, s, t);
-    slab.release();
+    v1::PyramidGpuV1 pyr;
+    float* d_lx = nullptr;
+    float* d_ly = nullptr;
+    v1::run_stage1_preproc(img, cfg, pyr, t);
+    v1::run_stage2_detect(cfg, pyr, out, d_lx, d_ly, t);
+    v1::run_stage3_describe(pyr, d_lx, d_ly, out, t);
+    if (d_lx) CUDA_CHECK(cudaFree(d_lx));
+    if (d_ly) CUDA_CHECK(cudaFree(d_ly));
+    pyr.release();
 }
 
 void back_v1(const ImageRGB& img_a, const ImageRGB& img_b,

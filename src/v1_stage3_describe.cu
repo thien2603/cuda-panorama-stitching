@@ -1,7 +1,8 @@
 /**
  * @file v1_stage3_describe.cu
- * @brief V1 Stage 3 (CUDA): 256-bit rotated BRIEF binary descriptor extraction [R7, R8, R14].
- *        Writes directly into GPU-resident DeviceFeatures (SoA) for zero-copy handoff to Stage 4.
+ * @brief V1 Basic CUDA — Stage 3 (Descriptor Extraction):
+ *        Direct 1-thread-per-keypoint 256-bit rotated BRIEF [R7, R8] reading the
+ *        sampling pattern from global memory (promoted to __constant__ memory in V2).
  */
 
 #include "v1_internal.cuh"
@@ -69,20 +70,32 @@ __global__ void rbrief_describe_v1(
 
 }  // namespace
 
-void run_stage3_describe(const FrontSlabV1& slab, DeviceFeatures& out,
-                         cudaStream_t s, StageTimings& t) {
+void run_stage3_describe(const PyramidGpuV1& pyr, const float* d_lx, const float* d_ly,
+                         DeviceFeatures& out, StageTimings& t) {
     if (out.n <= 0) return;
+
+    int8_t h_pattern[256][4];
+    get_brief_pattern(h_pattern);
+
+    int8_t* d_pattern = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_pattern, 256u * 4u * sizeof(int8_t)));
+
+    CudaTimer timer;
+    timer.start();
+    CUDA_CHECK(cudaMemcpy(d_pattern, &h_pattern[0][0], 256u * 4u * sizeof(int8_t), cudaMemcpyHostToDevice));
+    t.h2d_transfer_ms += static_cast<double>(timer.stop());
 
     const int block1d = 128;
     const int grid1d = (out.n + block1d - 1) / block1d;
 
-    CudaTimer timer;
-    timer.start(s);
-    rbrief_describe_v1<<<grid1d, block1d, 0, s>>>(
-        slab.make_meta(), slab.d_lx, slab.d_ly, out.angle, out.level,
-        slab.d_pattern, out.desc, out.n);
+    timer.start();
+    rbrief_describe_v1<<<grid1d, block1d>>>(
+        pyr.make_meta(), d_lx, d_ly, out.angle, out.level,
+        d_pattern, out.desc, out.n);
     CUDA_CHECK(cudaGetLastError());
-    const double s3_ms = static_cast<double>(timer.stop(s));
+    const double s3_ms = static_cast<double>(timer.stop());
+
+    CUDA_CHECK(cudaFree(d_pattern));
 
     t.stage3_describe_ms += s3_ms;
     t.total_kernel_ms += s3_ms;

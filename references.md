@@ -72,10 +72,10 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
 
 ---
 
-## 3. Thư viện I/O mã nguồn mở (chỉ dùng đọc/ghi đĩa)
+## 3. Định dạng ảnh I/O thuần C++ (không dùng thư viện ngoài)
 
-- **[R16] S. Barrett (2010–2023).** *stb — Single-File Public Domain Libraries for C/C++* (`stb_image.h` v2.30, `stb_image_write.h` v1.16). https://github.com/nothings/stb
-  - *Áp dụng:* Chỉ dùng tại `src/main.cu` và `src/stb_impl.cpp` cho đọc ảnh đầu vào (`stbi_load`) và ghi ảnh panorama kết quả (`stbi_write_jpg/png/bmp`). Không tham gia bất kỳ thuật toán tính toán nào và bị loại trừ hoàn toàn khỏi thời gian đo hiệu năng.
+- **[R16] Netpbm Project — PPM (Portable Pixmap, Binary P6) Format Specification.** https://netpbm.sourceforge.net/doc/ppm.html
+  - *Áp dụng (`src/main.cu` — `load_image_rgb` / `save_image_rgb`):* Đọc/ghi trực tiếp ảnh màu RGB 8-bit không nén định dạng P6 bằng `stdio` thuần C++ (~40 dòng), hoàn toàn không dùng thư viện ảnh ngoài (`stb`/`OpenCV`). Thời gian đọc/ghi đĩa bị loại trừ khỏi thời gian đo hiệu năng.
 
 ---
 

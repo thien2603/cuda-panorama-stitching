@@ -1,7 +1,8 @@
 /**
  * @file v1_stage5_homography.cu
  * @brief V1 Stage 5 (CUDA): Parallel RANSAC [R10] (1 thread/hypothesis, Hartley-normalized
- *        4-pt DLT [R11]), single-block reduction, and shared CPU all-inlier DLT + LM refinement.
+ *        4-pt DLT [R11]), linear global-memory scan for best hypothesis, and shared CPU
+ *        all-inlier DLT + LM refinement.
  */
 
 #include "v1_internal.cuh"
@@ -224,23 +225,19 @@ __device__ inline bool d_better_hypothesis(
     return i1 < i2;
 }
 
-__global__ void ransac_reduce_best_v1(
+// Straightforward single-thread linear scan in global memory (parallel/warp reduction reserved for V3)
+__global__ void ransac_find_best_v1(
     const int* __restrict__ counts,
     const double* __restrict__ err_sums,
     const double* __restrict__ Hs,
     int iterations,
     int* __restrict__ out_best_count,
     double* __restrict__ out_best_H) {
-    __shared__ int s_cnt[256];
-    __shared__ double s_err[256];
-    __shared__ int s_idx[256];
-
-    const int tid = threadIdx.x;
     int best_c = -1;
     double best_e = 1e30;
     int best_i = iterations;
 
-    for (int i = tid; i < iterations; i += blockDim.x) {
+    for (int i = 0; i < iterations; ++i) {
         const int c = counts[i];
         const double e = err_sums[i];
         if (d_better_hypothesis(c, e, i, best_c, best_e, best_i)) {
@@ -250,32 +247,11 @@ __global__ void ransac_reduce_best_v1(
         }
     }
 
-    s_cnt[tid] = best_c;
-    s_err[tid] = best_e;
-    s_idx[tid] = best_i;
-    __syncthreads();
-
-    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            const int c2 = s_cnt[tid + stride];
-            const double e2 = s_err[tid + stride];
-            const int i2 = s_idx[tid + stride];
-            if (d_better_hypothesis(c2, e2, i2, s_cnt[tid], s_err[tid], s_idx[tid])) {
-                s_cnt[tid] = c2;
-                s_err[tid] = e2;
-                s_idx[tid] = i2;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        *out_best_count = s_cnt[0];
-        if (s_cnt[0] >= 4 && s_idx[0] < iterations) {
-            const size_t h_base = static_cast<size_t>(s_idx[0]) * 9u;
-            for (int k = 0; k < 9; ++k) {
-                out_best_H[k] = Hs[h_base + static_cast<size_t>(k)];
-            }
+    *out_best_count = best_c;
+    if (best_c >= 4 && best_i < iterations) {
+        const size_t h_base = static_cast<size_t>(best_i) * 9u;
+        for (int k = 0; k < 9; ++k) {
+            out_best_H[k] = Hs[h_base + static_cast<size_t>(k)];
         }
     }
 }
@@ -356,7 +332,7 @@ bool run_stage5_ransac(
         d_counts, d_err_sums, d_Hs);
     CUDA_CHECK(cudaGetLastError());
 
-    ransac_reduce_best_v1<<<1, 256>>>(
+    ransac_find_best_v1<<<1, 1>>>(
         d_counts, d_err_sums, d_Hs, iterations, d_best_count, d_best_H);
     CUDA_CHECK(cudaGetLastError());
     const double kernel_ms = static_cast<double>(timer.stop());

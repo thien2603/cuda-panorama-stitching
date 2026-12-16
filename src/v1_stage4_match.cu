@@ -29,7 +29,6 @@ __global__ void bf_hamming_match_v1(
 
     uint32_t da[8];
     const size_t base_a = static_cast<size_t>(i) * 8u;
-    #pragma unroll
     for (int w = 0; w < 8; ++w) {
         da[w] = desc_a[base_a + static_cast<size_t>(w)];
     }
@@ -41,7 +40,6 @@ __global__ void bf_hamming_match_v1(
     for (int j = 0; j < nb; ++j) {
         const size_t base_b = static_cast<size_t>(j) * 8u;
         int d = 0;
-        #pragma unroll
         for (int w = 0; w < 8; ++w) {
             d += __popc(da[w] ^ desc_b[base_b + static_cast<size_t>(w)]);
         }
@@ -112,7 +110,7 @@ void run_stage4_match(const DeviceFeatures& fa, const DeviceFeatures& fb,
         CUDA_CHECK(cudaFree(d_matches));
         CUDA_CHECK(cudaFree(d_match_count));
 
-        // Sort by idx_a ascending for deterministic match-order parity with V0 (D4)
+        // Sort by idx_a ascending for deterministic match-order parity with V0
         std::sort(out_matches.begin(), out_matches.end(),
                   [](const GpuMatchV1& a, const GpuMatchV1& b) {
                       return a.idx_a < b.idx_a;

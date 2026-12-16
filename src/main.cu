@@ -10,16 +10,13 @@
  *   ./stitch --unit-test-ransac
  *
  * Compiles with both nvcc (on CUDA systems / Google Colab) and host g++ (for V0 CPU
- * builds via `g++ -O3 -std=c++11 -x c++ -Isrc src/main.cu src/v0_orb_stitch.cpp src/stb_impl.cpp`).
- *
- * Authors: Group 12 — Tran Danh Thien (23127120), Thieu Quang Vinh (23127143)
+ * builds via `g++ -O3 -std=c++11 -Isrc -x c++ src/main.cu -x none src/v0_*.cpp -o build/stitch`).
+ * Image I/O uses pure C++ binary PPM (P6) with zero external image libraries.
  */
 
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "versions.h"
-#include "stb_image.h"
-#include "stb_image_write.h"
 
 #include <algorithm>
 #include <cctype>
@@ -60,42 +57,81 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+// Pure C++ binary PPM (P6) reader/writer — zero external image libraries.
+bool read_ppm_token(FILE* f, std::string& tok) {
+    tok.clear();
+    int ch = std::fgetc(f);
+    while (ch != EOF) {
+        if (std::isspace(ch)) {
+            ch = std::fgetc(f);
+        } else if (ch == '#') {
+            while (ch != EOF && ch != '\n') ch = std::fgetc(f);
+        } else {
+            break;
+        }
+    }
+    if (ch == EOF) return false;
+    while (ch != EOF && !std::isspace(ch) && ch != '#') {
+        tok.push_back(static_cast<char>(ch));
+        ch = std::fgetc(f);
+    }
+    if (ch == '#') {
+        while (ch != EOF && ch != '\n') ch = std::fgetc(f);
+    }
+    return !tok.empty();
+}
+
 bool load_image_rgb(const std::string& path, ImageRGB& img) {
-    int w = 0, h = 0, ch = 0;
-    unsigned char* raw = stbi_load(path.c_str(), &w, &h, &ch, 3);
-    if (!raw) {
-        std::fprintf(stderr, "Error: cannot load image '%s' (%s)\n",
-                     path.c_str(), stbi_failure_reason());
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        std::fprintf(stderr, "Error: cannot open PPM image '%s'\n", path.c_str());
         return false;
     }
+    std::string magic, w_s, h_s, mv_s;
+    if (!read_ppm_token(f, magic) || magic != "P6" ||
+        !read_ppm_token(f, w_s) || !read_ppm_token(f, h_s) || !read_ppm_token(f, mv_s)) {
+        std::fprintf(stderr, "Error: invalid binary PPM (P6) header in '%s'\n", path.c_str());
+        std::fclose(f);
+        return false;
+    }
+    const int w = std::atoi(w_s.c_str());
+    const int h = std::atoi(h_s.c_str());
+    const int maxval = std::atoi(mv_s.c_str());
+    if (w <= 0 || h <= 0 || maxval != 255) {
+        std::fprintf(stderr, "Error: unsupported PPM dimensions/maxval (%dx%d, max=%d) in '%s'\n",
+                     w, h, maxval, path.c_str());
+        std::fclose(f);
+        return false;
+    }
+    const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
     img.width = w;
     img.height = h;
-    img.data.assign(raw, raw + static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
-    stbi_image_free(raw);
+    img.data.resize(nbytes);
+    const size_t got = std::fread(img.data.data(), 1, nbytes, f);
+    std::fclose(f);
+    if (got != nbytes) {
+        std::fprintf(stderr, "Error: truncated PPM pixel data in '%s' (got %zu/%zu bytes)\n",
+                     path.c_str(), got, nbytes);
+        img.data.clear();
+        img.width = img.height = 0;
+        return false;
+    }
     return true;
 }
 
 bool save_image_rgb(const std::string& path, const ImageRGB& img) {
     if (img.empty()) return false;
-    std::string ext;
-    auto dot = path.find_last_of('.');
-    if (dot != std::string::npos) {
-        ext = path.substr(dot);
-        for (size_t i = 0; i < ext.size(); ++i) {
-            ext[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[i])));
-        }
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "Error: cannot open output PPM '%s'\n", path.c_str());
+        return false;
     }
-    int ok = 0;
-    if (ext == ".png") {
-        ok = stbi_write_png(path.c_str(), img.width, img.height, 3,
-                            img.data.data(), img.width * 3);
-    } else if (ext == ".bmp") {
-        ok = stbi_write_bmp(path.c_str(), img.width, img.height, 3, img.data.data());
-    } else {
-        ok = stbi_write_jpg(path.c_str(), img.width, img.height, 3, img.data.data(), 95);
-    }
-    if (!ok) {
-        std::fprintf(stderr, "Error: failed to write output image '%s'\n", path.c_str());
+    std::fprintf(f, "P6\n%d %d\n255\n", img.width, img.height);
+    const size_t nbytes = img.data.size();
+    const size_t wrote = std::fwrite(img.data.data(), 1, nbytes, f);
+    std::fclose(f);
+    if (wrote != nbytes) {
+        std::fprintf(stderr, "Error: failed to write output PPM '%s'\n", path.c_str());
         return false;
     }
     return true;

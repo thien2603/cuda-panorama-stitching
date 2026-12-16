@@ -23,44 +23,34 @@ __device__ inline float d_edge_feather_weight(float x, float y, int w, int h) {
     return d_clamp_f(weight, 1e-4f, 1.0f);
 }
 
+// Straightforward global-memory atomic accumulation (block/warp reduction reserved for V3)
 __global__ void gain_comp_v1(
     const uint8_t* __restrict__ img_a, int wa, int ha,
     const uint8_t* __restrict__ img_b, int wb, int hb,
     const double* __restrict__ H_inv,
     unsigned long long* __restrict__ out_accum) {
-    __shared__ unsigned int s_acc[7];
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    if (tid < 7) s_acc[tid] = 0u;
-    __syncthreads();
-
     const int ax = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     const int ay = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    if (ax >= wa || ay >= ha) return;
 
-    if (ax < wa && ay < ha) {
-        const double bw = H_inv[6] * ax + H_inv[7] * ay + H_inv[8];
-        if (bw > 1e-5) {
-            const double bx = (H_inv[0] * ax + H_inv[1] * ay + H_inv[2]) / bw;
-            const double by = (H_inv[3] * ax + H_inv[4] * ay + H_inv[5]) / bw;
-            if (bx >= 0.0 && bx <= static_cast<double>(wb - 1) &&
-                by >= 0.0 && by <= static_cast<double>(hb - 1)) {
-                const int bxi = static_cast<int>(bx + 0.5);
-                const int byi = static_cast<int>(by + 0.5);
-                const size_t ia = (static_cast<size_t>(ay) * wa + ax) * 3u;
-                const size_t ib = (static_cast<size_t>(byi) * wb + bxi) * 3u;
-                atomicAdd(&s_acc[0], static_cast<unsigned int>(img_a[ia + 0]));
-                atomicAdd(&s_acc[1], static_cast<unsigned int>(img_a[ia + 1]));
-                atomicAdd(&s_acc[2], static_cast<unsigned int>(img_a[ia + 2]));
-                atomicAdd(&s_acc[3], static_cast<unsigned int>(img_b[ib + 0]));
-                atomicAdd(&s_acc[4], static_cast<unsigned int>(img_b[ib + 1]));
-                atomicAdd(&s_acc[5], static_cast<unsigned int>(img_b[ib + 2]));
-                atomicAdd(&s_acc[6], 1u);
-            }
-        }
-    }
-    __syncthreads();
+    const double bw = H_inv[6] * ax + H_inv[7] * ay + H_inv[8];
+    if (bw <= 1e-5) return;
 
-    if (tid < 7 && s_acc[tid] > 0u) {
-        atomicAdd(&out_accum[tid], static_cast<unsigned long long>(s_acc[tid]));
+    const double bx = (H_inv[0] * ax + H_inv[1] * ay + H_inv[2]) / bw;
+    const double by = (H_inv[3] * ax + H_inv[4] * ay + H_inv[5]) / bw;
+    if (bx >= 0.0 && bx <= static_cast<double>(wb - 1) &&
+        by >= 0.0 && by <= static_cast<double>(hb - 1)) {
+        const int bxi = static_cast<int>(bx + 0.5);
+        const int byi = static_cast<int>(by + 0.5);
+        const size_t ia = (static_cast<size_t>(ay) * wa + ax) * 3u;
+        const size_t ib = (static_cast<size_t>(byi) * wb + bxi) * 3u;
+        atomicAdd(&out_accum[0], static_cast<unsigned long long>(img_a[ia + 0]));
+        atomicAdd(&out_accum[1], static_cast<unsigned long long>(img_a[ia + 1]));
+        atomicAdd(&out_accum[2], static_cast<unsigned long long>(img_a[ia + 2]));
+        atomicAdd(&out_accum[3], static_cast<unsigned long long>(img_b[ib + 0]));
+        atomicAdd(&out_accum[4], static_cast<unsigned long long>(img_b[ib + 1]));
+        atomicAdd(&out_accum[5], static_cast<unsigned long long>(img_b[ib + 2]));
+        atomicAdd(&out_accum[6], 1ull);
     }
 }
 
@@ -121,7 +111,6 @@ __global__ void warp_blend_v1(
 
     const float gains[3] = {gain0, gain1, gain2};
     float cb[3];
-    #pragma unroll
     for (int c = 0; c < 3; ++c) {
         const float v0 = img_b[i00 + c] + fx * (static_cast<float>(img_b[i10 + c]) - img_b[i00 + c]);
         const float v1 = img_b[i01 + c] + fx * (static_cast<float>(img_b[i11 + c]) - img_b[i01 + c]);
@@ -137,7 +126,6 @@ __global__ void warp_blend_v1(
         const float w_b = d_edge_feather_weight(static_cast<float>(bx), static_cast<float>(by), wb, hb);
         const float inv_sum = 1.0f / (w_a + w_b);
         const size_t ia = (static_cast<size_t>(ay) * wa + ax) * 3u;
-        #pragma unroll
         for (int c = 0; c < 3; ++c) {
             const float ca_val = static_cast<float>(img_a[ia + c]);
             const float blended = (w_a * ca_val + w_b * cb[c]) * inv_sum;

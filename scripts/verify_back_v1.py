@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build and independently verify V1 Back-end (src/back_v1.cu, P2-6) on a CUDA GPU (e.g. Google Colab).
+"""Build and independently verify V1 Back-end (Stages 4-6) on a CUDA GPU (e.g. Google Colab).
 
 What this script does:
   1. Detects GPU compute capability and builds `build/stitch` with nvcc
-     (`src/main.cu src/v0_orb_stitch.cpp src/back_v1.cu src/stb_impl.cpp`).
+     (`src/*.cu` + `src/*.cpp`, pure C++ PPM P6 I/O).
   2. Runs `--unit-test-ransac` for V0 (CPU) and V1 (GPU).
   3. Runs V0 (`--version 0 --front 0`) and V1 back-end (`--version 1 --front 0`)
-     in the same session across all 15 pairs (4 sites x 3 res + 3 synthetic).
+     in the same session across all 15 pairs (4 sites x 3 res + 3 synthetic, .ppm).
   4. Verifies every pair against V0 via `scripts/compare_result.py` (D3).
   5. Prints the Before-vs-After per-stage Trade-off Table (S4, S5, S6, H2D, D2H)
      needed for VANDAP.md Questions 2 & 3.
@@ -102,27 +102,31 @@ def main():
         p = subprocess.run([exe, "--unit-test-ransac"] + flags, capture_output=True, text=True, check=True)
         print(" ", p.stdout.strip())
 
+    if not os.path.isfile("dataset/prepared/site1_outdoor/small/left.ppm") and os.path.isfile("scripts/convert_dataset_ppm.py"):
+        print("Converting dataset .jpg -> .ppm (P6) via scripts/convert_dataset_ppm.py ...")
+        subprocess.run([sys.executable, "scripts/convert_dataset_ppm.py"], check=True)
+
     pairs = []
     for s in SITES:
         for r in RESOLUTIONS:
-            pairs.append((f"{s}_{r}", s, r, f"dataset/prepared/{s}/{r}/left.jpg", f"dataset/prepared/{s}/{r}/right.jpg"))
+            pairs.append((f"{s}_{r}", s, r, f"dataset/prepared/{s}/{r}/left.ppm", f"dataset/prepared/{s}/{r}/right.ppm"))
     for r in RESOLUTIONS:
-        pairs.append((f"synthetic_{r}", "synthetic", r, f"dataset/synthetic/{r}/left.jpg", f"dataset/synthetic/{r}/right.jpg"))
+        pairs.append((f"synthetic_{r}", "synthetic", r, f"dataset/synthetic/{r}/left.ppm", f"dataset/synthetic/{r}/right.ppm"))
 
     print(f"\n=== 2. End-to-End Parity Verification: V1 Back (--version 1 --front 0) vs V0 ({len(pairs)} pairs, --runs {args.runs}) ===")
     results = []
     all_pass = True
     for name, site, res, lp, rp in pairs:
-        ref_jpg = f"outputs_ref/{name}_v0.jpg"
+        ref_ppm = f"outputs_ref/{name}_v0.ppm"
         ref_json = f"outputs_ref/{name}_v0.json"
-        v1_jpg = f"outputs_v1_back/{name}_v1b.jpg"
+        v1_ppm = f"outputs_v1_back/{name}_v1b.ppm"
         v1_json = f"outputs_v1_back/{name}_v1b.json"
 
-        d0 = run_stitch(exe, lp, rp, ref_jpg, ref_json, back_ver=0, front_ver=0, runs=args.runs)
-        d1 = run_stitch(exe, lp, rp, v1_jpg, v1_json, back_ver=1, front_ver=0, runs=args.runs)
+        d0 = run_stitch(exe, lp, rp, ref_ppm, ref_json, back_ver=0, front_ver=0, runs=args.runs)
+        d1 = run_stitch(exe, lp, rp, v1_ppm, v1_json, back_ver=1, front_ver=0, runs=args.runs)
 
         cmp_p = subprocess.run(
-            [sys.executable, "scripts/compare_result.py", ref_json, v1_json, ref_jpg, v1_jpg],
+            [sys.executable, "scripts/compare_result.py", ref_json, v1_json, ref_ppm, v1_ppm],
             capture_output=True, text=True,
         )
         ok = (cmp_p.returncode == 0)
