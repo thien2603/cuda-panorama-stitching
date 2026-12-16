@@ -1,6 +1,25 @@
+# CUDA intermediate compilation artifacts
 *.i
 *.ii
 *.gpu
 *.ptx
 *.cubin
 *.fatbin
+*.o
+*.exe
+
+# Local build, extracted dataset, benchmark outputs & caches
+build/
+build_*/
+dataset/
+outputs/
+outputs_*/
+profiling/
+profiling_*/
+__pycache__/
+*.ppm
+.vscode/
+
+# Local reference/slides kept out of main branch
+SUBMISSION_FULL.md
+slide.html
