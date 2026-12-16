@@ -141,14 +141,19 @@ StitchResult run_pipeline(
     const ImageRGB& img_a, const ImageRGB& img_b,
     const StitchConfig& cfg,
     FeatureSet* dump_fa = nullptr,
-    FeatureSet* dump_fb = nullptr) {
+    FeatureSet* dump_fb = nullptr, double* front_wall_ms = nullptr) {
     StitchResult res;
     auto t_start = HostClock::now();
+    // Time through delivery of both feature sets in the back-end's memory space.
+    auto front_ready = [&]() {
+        if (front_wall_ms) *front_wall_ms = host_elapsed_ms(t_start, HostClock::now());
+    };
 
     if (front_ver == 0 && back_ver == 0) {
         FeatureSet fa, fb;
         front_v0(img_a, cfg, fa, res.timings);
         front_v0(img_b, cfg, fb, res.timings);
+        front_ready();
         back_v0(img_a, img_b, fa, fb, cfg, res);
         if (dump_fa) *dump_fa = std::move(fa);
         if (dump_fb) *dump_fb = std::move(fb);
@@ -163,7 +168,7 @@ StitchResult run_pipeline(
         upload_features(fa, d_fa, &h2d_a);
         upload_features(fb, d_fb, &h2d_b);
         res.timings.h2d_transfer_ms += (h2d_a + h2d_b);
-
+        front_ready();
         back_fn(img_a, img_b, d_fa, d_fb, cfg, res);
         free_device_features(d_fa);
         free_device_features(d_fb);
@@ -178,12 +183,12 @@ StitchResult run_pipeline(
 
         FeatureSet fa, fb;
         double d2h_a = 0.0, d2h_b = 0.0;
-        download_features(d_fa, fa, &d2h_a);
-        download_features(d_fb, fb, &d2h_b);
+        download_features(d_fa, fa, &d2h_a, cfg);
+        download_features(d_fb, fb, &d2h_b, cfg);
         res.timings.d2h_transfer_ms += (d2h_a + d2h_b);
         free_device_features(d_fa);
         free_device_features(d_fb);
-
+        front_ready();
         back_v0(img_a, img_b, fa, fb, cfg, res);
         if (dump_fa) *dump_fa = std::move(fa);
         if (dump_fb) *dump_fb = std::move(fb);
@@ -210,10 +215,11 @@ StitchResult run_pipeline(
         front_fn(img_a, cfg, d_fa, nullptr, res.timings);
         front_fn(img_b, cfg, d_fb, nullptr, res.timings);
 #endif
+        front_ready();
         back_fn(img_a, img_b, d_fa, d_fb, cfg, res);
 
-        if (dump_fa) download_features(d_fa, *dump_fa, nullptr);
-        if (dump_fb) download_features(d_fb, *dump_fb, nullptr);
+        if (dump_fa) download_features(d_fa, *dump_fa, nullptr, cfg);
+        if (dump_fb) download_features(d_fb, *dump_fb, nullptr, cfg);
         free_device_features(d_fa);
         free_device_features(d_fb);
     }
@@ -345,8 +351,13 @@ int main(int argc, char** argv) {
     double min_transfer_total_ms = 1e30;
 
     StitchResult last_res = std::move(warmup);
+    double sum_front_ms = 0, min_front_ms = 1e30;
     for (int r = 0; r < runs; ++r) {
-        StitchResult cur = run_pipeline(front_ver, back_ver, img_a, img_b, cfg);
+        double front_ms = 0;
+        StitchResult cur = run_pipeline(front_ver, back_ver, img_a, img_b, cfg,
+                                        nullptr, nullptr, &front_ms);
+        sum_front_ms += front_ms;
+        min_front_ms = std::min(min_front_ms, front_ms);
         const StageTimings& t = cur.timings;
         avg_t.stage1_preproc_ms += t.stage1_preproc_ms;
         avg_t.stage2_detect_ms += t.stage2_detect_ms;
@@ -453,6 +464,8 @@ int main(int argc, char** argv) {
        << ",\"stage1_ms\":" << std::setprecision(4) << avg_t.stage1_preproc_ms
        << ",\"stage2_ms\":" << avg_t.stage2_detect_ms
        << ",\"stage3_ms\":" << avg_t.stage3_describe_ms
+       << ",\"front_wall_ms\":" << sum_front_ms * inv_r
+       << ",\"front_min_ms\":" << min_front_ms
        << ",\"stage4_ms\":" << avg_t.stage4_match_ms
        << ",\"stage5_ms\":" << avg_t.stage5_homography_ms
        << ",\"stage5_cpu_refine_ms\":" << avg_t.stage5_cpu_refine_ms

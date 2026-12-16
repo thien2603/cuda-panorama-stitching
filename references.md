@@ -1,6 +1,6 @@
 # References — CSC14120 Panorama Stitching (Group 12)
 
-Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh (Stages 1–6) và kỹ thuật song song hóa GPU/CUDA được sử dụng trong đồ án. Mọi hàm/kernel trong `src/v0/*`, `src/v1/*` đều ánh xạ trực tiếp tới mã trích dẫn `[R1]`–`[R17]` dưới đây và **không tùy biến tham số/hằng số theo tập ảnh**.
+Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh (Stages 1–6) và kỹ thuật song song hóa GPU/CUDA được sử dụng trong đồ án. Mọi hàm/kernel trong `src/v0/*`, `src/v1/*`, `src/v2/*`, `src/v3/*`, `src/v4/*` đều ánh xạ trực tiếp tới mã trích dẫn `[R1]`–`[R19]` dưới đây và **không tùy biến tham số/hằng số theo tập ảnh**.
 
 ---
 
@@ -68,7 +68,13 @@ Tài liệu tham khảo xác thực cho toàn bộ thuật toán xử lý ảnh 
     - **Đo thời gian chính xác:** Dùng `cudaEventRecord` / `cudaEventElapsedTime` cho mọi kernel và truyền dữ liệu H2D/D2H, tách biệt với warm-up và Disk I/O.
 
 - **[R15] D. B. Kirk and W.-M. W. Hwu (2022).** *Programming Massively Parallel Processors: A Hands-on Approach*, 4th Edition, Morgan Kaufmann (Elsevier).
-  - *Áp dụng:* Thiết kế phép tích chập tách được (*separable stencil*, Chương 7), tối ưu băng thông bộ nhớ và hợp nhất truy cập (*memory coalescing*, Chương 6), phân hoạch dữ liệu đồng đều trên lưới thread GPU, và nền tảng cho các phiên bản tối ưu tiếp theo (tiling bộ nhớ chia sẻ ở V2, giảm thiểu nguyên tử bằng prefix-sum ở V3, chồng lắp stream ở V4).
+  - *Áp dụng:* Thiết kế phép tích chập tách được (*separable stencil*) kết hợp tiling trên bộ nhớ chia sẻ có viền halo (`__shared__` + `__constant__`, Chương 7, áp dụng cho **V2 Stage 1**), tối ưu băng thông bộ nhớ và hợp nhất truy cập (*memory coalescing*, Chương 6), texture cache 2D cho biến đổi hình học (**V2 Stage 6**), và nền tảng reduction song song (Chương 10).
+
+- **[R18] K. E. Batcher (1968).** *"Sorting Networks and Their Applications."* Proceedings of the AFIPS Spring Joint Computer Conference, Vol. 32, pp. 307–314. DOI: `10.1145/1468075.1468121`.
+  - *Áp dụng (**V3 Stage 2** — `bitonic_sort_cells_v3`, `canonicalize_level_v3`, kế thừa ý tưởng từ thiết kế `front_v1_v3.cu` của thành viên Trần Danh Thiện):* Mạng sắp xếp song song Bitonic Sort trên từng ô lưới $8\times 5$ và bước chuẩn hóa thứ tự khóa 64-bit `(uint64_t(~__float_as_uint(score)) << 32) | pos` hoàn toàn trên GPU, kết hợp tìm thứ hạng song song bằng tìm kiếm nhị phân (*parallel rank-merge*) trên 40 danh sách đã sắp xếp để loại bỏ hoàn toàn truyền D2H/CPU Top-K/H2D.
+
+- **[R19] M. Harris (2007).** *"Optimizing Parallel Reduction in CUDA."* NVIDIA Developer Technology Technical Presentation (https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf).
+  - *Áp dụng (**V2 Stage 6** — `gain_comp_v2` block-level privatization trên `__shared__` giảm xung đột `atomicAdd` toàn cục lên tới $256\times$; và **V3 Stage 5** — `ransac_reduce_best_v3` cây rút gọn song song trên `__shared__` thay thế vòng duyệt đơn luồng của V1).*
 
 ---
 

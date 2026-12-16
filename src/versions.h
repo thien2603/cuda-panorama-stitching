@@ -12,6 +12,8 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -164,7 +166,8 @@ inline void upload_features(const FeatureSet& h, DeviceFeatures& d, double* out_
 #endif
 }
 
-inline void download_features(const DeviceFeatures& d, FeatureSet& h, double* out_d2h_ms = nullptr) {
+inline void download_features(const DeviceFeatures& d, FeatureSet& h, double* out_d2h_ms = nullptr,
+                              const StitchConfig& cfg = StitchConfig{}) {
     h.width = d.width;
     h.height = d.height;
     const int n = d.n;
@@ -200,12 +203,21 @@ inline void download_features(const DeviceFeatures& d, FeatureSet& h, double* ou
     if (out_d2h_ms) *out_d2h_ms = 0.0;
 #endif
 
+    // DeviceFeatures stores base coordinates only. Restore integer pyramid
+    // coordinates for .feat dumps using the same rounded widths as V0.
+    std::vector<float> scales(cfg.num_levels, 1.0f);
+    double inverse = 1.0;
+    for (int l = 1; l < cfg.num_levels; ++l) {
+        inverse /= cfg.scale_factor;
+        int w = std::max(64, int(std::round(d.width * inverse)));
+        scales[l] = float(d.width) / w;
+    }
     for (int i = 0; i < n; ++i) {
         Keypoint kp;
         kp.x = hx[i];
         kp.y = hy[i];
-        kp.lx = hx[i];
-        kp.ly = hy[i];
+        kp.lx = std::round(hx[i] / scales.at(hlevel[i]));
+        kp.ly = std::round(hy[i] / scales.at(hlevel[i]));
         kp.score = hscore[i];
         kp.angle = hangle[i];
         kp.level = hlevel[i];
