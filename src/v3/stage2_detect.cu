@@ -2,7 +2,7 @@
  * @file v3/stage2_detect.cu
  * @brief V3 Stage 2 (Algorithmic Parallelism — 100% On-GPU Grid Top-K Selection):
  *        Eliminates V1/V2's D2H candidate transfer, CPU 8x5 Top-K sort, and H2D keypoint upload.
- *        - harris_response_v1    : Pure 5x5 Harris corner response (Harris & Stephens, 1988)
+ *        - harris_response_v1    : optional FAST-9 gate + 5x5 Harris corner response (Harris & Stephens, 1988)
  *        - nms_bin_cells_v3      : 3x3 NMS packing 64-bit key (~float_as_uint(score)<<32 | pos)
  *                                  directly into 40 spatial cells (8x5) with bounds guard
  *        - bitonic_sort_cells_v3 : Batcher Bitonic Sort (1968) per cell (1 block / cell)
@@ -317,7 +317,7 @@ void launch_stage2_on_device(
         const dim3 grid_inner(helper::div_up(avail_w, 16), helper::div_up(avail_h, 16));
 
         v1::launch_harris_response_v1(
-            h_levels[l].raw, d_score_map, w, h, border, cfg.harris_k, stream);
+            h_levels[l].raw, d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k, stream);
 
         nms_bin_cells_v3<<<grid_inner, block2d, 0, stream>>>(
             d_score_map, w, h, border,

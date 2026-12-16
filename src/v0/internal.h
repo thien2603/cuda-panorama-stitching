@@ -33,11 +33,11 @@ struct PyramidLevel {
     std::vector<uint8_t> smooth;
 };
 
-// Stage 1: Grayscale + 7x7 separable Gaussian + 6-level bilinear pyramid
+// Stage 1: Grayscale + 7x7 separable Gaussian + configurable bilinear pyramid
 void build_pyramid(const ImageRGB& img, const StitchConfig& cfg,
                    std::vector<PyramidLevel>& pyr);
 
-// Stage 2: Pure 5x5 Harris corner response + 3x3 NMS + 8x5 Top-K + IC orientation
+// Stage 2: FAST-9 gate + 5x5 Harris corner response + 3x3 NMS + 8x5 Top-K + IC orientation
 void detect_keypoints(const std::vector<PyramidLevel>& pyr, const StitchConfig& cfg,
                       std::vector<Keypoint>& out_kps);
 

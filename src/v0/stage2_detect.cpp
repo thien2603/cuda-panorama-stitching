@@ -1,10 +1,11 @@
 /**
  * @file v0/stage2_detect.cpp
- * @brief V0 Stage 2 (CPU): Pure 5x5 Harris corner response (Harris & Stephens, 1988),
+ * @brief V0 Stage 2 (CPU): optional FAST-9 gate + 5x5 Harris corner response (Harris & Stephens, 1988),
  *        3x3 NMS, 8x5 grid-stratified Top-K, and Intensity Centroid orientation
  *        (Rublee et al., 2011).
  */
 
+#include "helper/fast9.h"
 #include "internal.h"
 
 #include <algorithm>
@@ -99,9 +100,11 @@ void detect_keypoints(
         score_map.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
         const uint8_t* raw = pyr[l].raw.data();
 
-        // Pass 1: Pure 5x5 Harris corner response R = det(M) - k * tr(M)^2
+        // Pass 1: optional FAST-9 gate + 5x5 Harris corner response R = det(M) - k * tr(M)^2
         for (int y = border; y < h - border; ++y) {
             for (int x = border; x < w - border; ++x) {
+                if (cfg.fast_threshold >= 0 &&
+                    !helper::fast9(raw + y * w + x, w, cfg.fast_threshold)) continue;
                 const float r = harris_score_5x5(raw, w, x, y, cfg.harris_k);
                 if (r > 0.0f) {
                     score_map[y * w + x] = r;

@@ -2,12 +2,13 @@
  * @file v1/stage2_detect.cu
  * @brief V1 Basic CUDA — Stage 2 (Keypoint Detection):
  *        Direct 1-thread-per-unit GPU parallelization of V0 Stage 2 using global memory only.
- *          - harris_response_v1 : 2D 16x16, pure 5x5 Harris corner response (Harris & Stephens, 1988)
+ *          - harris_response_v1 : 2D 16x16, optional FAST-9 gate + 5x5 Harris corner response (Harris & Stephens, 1988)
  *          - nms3x3_compact_v1  : 2D 16x16, 3x3 NMS + global atomicAdd compaction
  *          - 8x5 Grid-stratified Top-K + canonical sort on CPU (matches V0 deterministically)
  *          - ic_orientation_v1  : 1D 128, 1 thread/keypoint, r=15 Intensity Centroid
  */
 
+#include "helper/fast9.h"
 #include "internal.cuh"
 #include "helper/keypoint_device.cuh"
 
@@ -51,13 +52,14 @@ __device__ __forceinline__ float harris_score_5x5_dev(
 __global__ void harris_response_v1(
     const uint8_t* __restrict__ raw,
     float* __restrict__ score_map,
-    int w, int h, int border, float harris_k) {
+    int w, int h, int border, int fast_threshold, float harris_k) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
 
     float score = 0.0f;
-    if (x >= border && x < w - border && y >= border && y < h - border) {
+    if (x >= border && x < w - border && y >= border && y < h - border &&
+        (fast_threshold < 0 || helper::fast9(raw + y * w + x, w, fast_threshold))) {
         const float r = harris_score_5x5_dev(raw, w, x, y, harris_k);
         if (r > 0.0f) score = r;
     }
@@ -105,11 +107,11 @@ __global__ void ic_orientation_v1(
 
 void launch_harris_response_v1(const uint8_t* d_raw, float* d_score_map,
                                int w, int h, int border,
-                               float harris_k, cudaStream_t stream) {
+                               int fast_threshold, float harris_k, cudaStream_t stream) {
     const dim3 block(16, 16);
     const dim3 grid(helper::div_up(w, 16), helper::div_up(h, 16));
     harris_response_v1<<<grid, block, 0, stream>>>(
-        d_raw, d_score_map, w, h, border, harris_k);
+        d_raw, d_score_map, w, h, border, fast_threshold, harris_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -170,7 +172,7 @@ void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
         CUDA_CHECK(cudaMemset(d_cand_count, 0, sizeof(int)));
 
         timer.start();
-        launch_harris_response_v1(pyr.d_raw[l], d_score_map, w, h, border, cfg.harris_k, nullptr);
+        launch_harris_response_v1(pyr.d_raw[l], d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k, nullptr);
         nms3x3_compact_v1<<<grid_inner, block>>>(
             d_score_map, w, h, border, d_cands, d_cand_count, max_cands);
         CUDA_CHECK(cudaGetLastError());

@@ -5,7 +5,7 @@
  *
  * Usage:
  *   ./stitch <left_image> <right_image> <output_image> --version <0|1|...>
- *            [--front <0|1|...>] [--runs N] [--save-h <file.json>]
+ *            [--front <0|1|...>] [--levels 3|6] [--detector fast-harris|harris] [--runs N] [--save-h <file.json>]
  *            [--dump-features <prefix>] [--no-gain]
  *   ./stitch --unit-test-ransac
  *
@@ -237,7 +237,7 @@ void print_usage(const char* prog) {
     std::printf(
         "Usage:\n"
         "  %s <left_image> <right_image> <output_image> --version <0|1|...> "
-        "[--front <0|1|...>] [--runs N] [--save-h path] [--dump-features prefix] [--no-gain]\n"
+        "[--front <0|1|...>] [--levels 3|6] [--detector fast-harris|harris] [--runs N] [--save-h path] [--dump-features prefix] [--no-gain]\n"
         "  %s --unit-test-ransac [--version <0|1|...>]\n",
         prog, prog);
 }
@@ -262,6 +262,20 @@ int main(int argc, char** argv) {
             version = std::atoi(argv[++i]);
         } else if (arg == "--front" && i + 1 < argc) {
             front_ver = std::atoi(argv[++i]);
+        } else if (arg == "--levels") {
+            if (++i >= argc || (std::string(argv[i]) != "3" && std::string(argv[i]) != "6")) {
+                std::fprintf(stderr, "Expected --levels 3 or 6\n");
+                return 2;
+            }
+            cfg.num_levels = std::atoi(argv[i]);
+        } else if (arg == "--detector") {
+            const std::string mode = ++i < argc ? argv[i] : "";
+            if (mode == "harris") cfg.fast_threshold = -1;
+            else if (mode == "fast-harris") cfg.fast_threshold = StitchConfig{}.fast_threshold;
+            else {
+                std::fprintf(stderr, "Expected --detector fast-harris or harris\n");
+                return 2;
+            }
         } else if (arg == "--runs" && i + 1 < argc) {
             runs = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--save-h" && i + 1 < argc) {
@@ -446,6 +460,8 @@ int main(int argc, char** argv) {
     js << std::fixed << std::setprecision(8)
        << "{"
        << "\"version\":" << back_ver
+       << ",\"levels\":" << cfg.num_levels
+       << ",\"fast_threshold\":" << cfg.fast_threshold
        << ",\"front_version\":" << front_ver
        << ",\"back_version\":" << back_ver
        << ",\"gpu_name\":\"" << json_escape(gpu_name) << "\""

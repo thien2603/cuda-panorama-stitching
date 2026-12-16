@@ -30,7 +30,7 @@ struct LevelSpecV3 {
     const uint8_t* smooth;
 };
 
-// Stage 2 (V3): On-GPU Harris 5x5 + NMS + Bitonic Sort + Parallel Rank-Merge + IC orientation
+// Stage 2 (V3): On-GPU FAST-9 gate + Harris 5x5 + NMS + Bitonic Sort + Parallel Rank-Merge + IC orientation
 void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t);

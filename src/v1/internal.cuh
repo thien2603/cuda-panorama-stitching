@@ -27,7 +27,7 @@ struct GpuCandidateV1 {
     float score;
 };
 
-// Stage 1: Grayscale + separable 7x7 Gaussian + 6-level bilinear pyramid (global memory)
+// Stage 1: Grayscale + separable 7x7 Gaussian + configurable bilinear pyramid (global memory)
 void run_stage1_preproc(const ImageRGB& img, const StitchConfig& cfg,
                         helper::PyramidGpu& pyr, StageTimings& t);
 
@@ -38,15 +38,15 @@ void launch_stage1_on_device(const uint8_t* d_rgb, float* d_blur_tmp,
                              const int* w, const int* h, int num_levels,
                              cudaStream_t stream, double& out_kernel_ms);
 
-// Stage 2: Pure Harris 5x5 + 3x3 NMS compaction + 8x5 Top-K + IC orientation (global memory)
+// Stage 2: FAST-9 gate + Harris 5x5 + 3x3 NMS compaction + 8x5 Top-K + IC orientation (global memory)
 void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t);
 
-// Reusable pure 5x5 Harris corner response launcher (shared by V1-V4)
+// Reusable FAST-9 gate + 5x5 Harris corner response launcher (shared by V1-V4)
 void launch_harris_response_v1(const uint8_t* d_raw, float* d_score_map,
                                int w, int h, int border,
-                               float harris_k, cudaStream_t stream);
+                               int fast_threshold, float harris_k, cudaStream_t stream);
 
 // Stage 3: 256-bit rotated BRIEF descriptors directly into GPU DeviceFeatures (global memory)
 void run_stage3_describe(const helper::PyramidGpu& pyr, const float* d_lx, const float* d_ly,

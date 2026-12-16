@@ -103,7 +103,8 @@ inline void sort_feature_set(FeatureSet& fs) {
 }
 
 struct StitchConfig {
-    int num_levels = 6;
+    int num_levels = 3;
+    int fast_threshold = 14;  // Negative disables FAST for the dense Harris baseline.
     float scale_factor = 1.2f;
     int max_keypoints = 4000;
     int border_margin = 18;
