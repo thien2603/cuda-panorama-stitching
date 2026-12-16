@@ -70,55 +70,77 @@ __global__ void bf_hamming_match_v1(
 
 }  // namespace
 
+void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
+                             const StitchConfig& cfg,
+                             GpuMatchV1* d_matches, int* d_match_count,
+                             cudaStream_t stream,
+                             std::vector<GpuMatchV1>& out_matches,
+                             double& out_kernel_ms, double& out_d2h_ms) {
+    out_matches.clear();
+    out_kernel_ms = 0.0;
+    out_d2h_ms = 0.0;
+    if (fa.n <= 0 || fb.n < 2) return;
+
+    CUDA_CHECK(cudaMemsetAsync(d_match_count, 0, sizeof(int), stream));
+
+    CudaTimer timer;
+    const int block_s4 = 128;
+    const int grid_s4 = (fa.n + block_s4 - 1) / block_s4;
+    timer.start(stream);
+    bf_hamming_match_v1<<<grid_s4, block_s4, 0, stream>>>(
+        fa.desc, fa.x, fa.y, fa.n,
+        fb.desc, fb.x, fb.y, fb.n,
+        cfg.max_hamming_dist, cfg.ratio_threshold,
+        d_matches, d_match_count);
+    CUDA_CHECK(cudaGetLastError());
+    out_kernel_ms = static_cast<double>(timer.stop(stream));
+
+    int h_count = 0;
+    timer.start(stream);
+    CUDA_CHECK(cudaMemcpyAsync(&h_count, d_match_count, sizeof(int),
+                               cudaMemcpyDeviceToHost, stream));
+    out_d2h_ms += static_cast<double>(timer.stop(stream));
+
+    if (h_count > 0) {
+        out_matches.resize(static_cast<size_t>(h_count));
+        timer.start(stream);
+        CUDA_CHECK(cudaMemcpyAsync(
+            out_matches.data(), d_matches,
+            static_cast<size_t>(h_count) * sizeof(GpuMatchV1),
+            cudaMemcpyDeviceToHost, stream));
+        out_d2h_ms += static_cast<double>(timer.stop(stream));
+    }
+
+    // Sort by idx_a ascending for deterministic match-order parity with V0
+    std::sort(out_matches.begin(), out_matches.end(),
+              [](const GpuMatchV1& a, const GpuMatchV1& b) {
+                  return a.idx_a < b.idx_a;
+              });
+}
+
 void run_stage4_match(const DeviceFeatures& fa, const DeviceFeatures& fb,
                       const StitchConfig& cfg, std::vector<GpuMatchV1>& out_matches,
                       StageTimings& t) {
     out_matches.clear();
     double s4_kernel_ms = 0.0;
+    double s4_d2h_ms = 0.0;
 
     if (fa.n > 0 && fb.n >= 2) {
         GpuMatchV1* d_matches = nullptr;
         int* d_match_count = nullptr;
         CUDA_CHECK(cudaMalloc(&d_matches, static_cast<size_t>(fa.n) * sizeof(GpuMatchV1)));
         CUDA_CHECK(cudaMalloc(&d_match_count, sizeof(int)));
-        CUDA_CHECK(cudaMemset(d_match_count, 0, sizeof(int)));
 
-        CudaTimer timer;
-        const int block_s4 = 128;
-        const int grid_s4 = (fa.n + block_s4 - 1) / block_s4;
-        timer.start();
-        bf_hamming_match_v1<<<grid_s4, block_s4>>>(
-            fa.desc, fa.x, fa.y, fa.n,
-            fb.desc, fb.x, fb.y, fb.n,
-            cfg.max_hamming_dist, cfg.ratio_threshold,
-            d_matches, d_match_count);
-        CUDA_CHECK(cudaGetLastError());
-        s4_kernel_ms = static_cast<double>(timer.stop());
-
-        int h_count = 0;
-        timer.start();
-        CUDA_CHECK(cudaMemcpy(&h_count, d_match_count, sizeof(int), cudaMemcpyDeviceToHost));
-        if (h_count > 0) {
-            out_matches.resize(static_cast<size_t>(h_count));
-            CUDA_CHECK(cudaMemcpy(
-                out_matches.data(), d_matches,
-                static_cast<size_t>(h_count) * sizeof(GpuMatchV1),
-                cudaMemcpyDeviceToHost));
-        }
-        t.d2h_transfer_ms += static_cast<double>(timer.stop());
+        launch_stage4_on_device(fa, fb, cfg, d_matches, d_match_count, nullptr,
+                                out_matches, s4_kernel_ms, s4_d2h_ms);
 
         CUDA_CHECK(cudaFree(d_matches));
         CUDA_CHECK(cudaFree(d_match_count));
-
-        // Sort by idx_a ascending for deterministic match-order parity with V0
-        std::sort(out_matches.begin(), out_matches.end(),
-                  [](const GpuMatchV1& a, const GpuMatchV1& b) {
-                      return a.idx_a < b.idx_a;
-                  });
     }
 
     t.stage4_match_ms = s4_kernel_ms;
     t.total_kernel_ms += s4_kernel_ms;
+    t.d2h_transfer_ms += s4_d2h_ms;
 }
 
 }  // namespace v1

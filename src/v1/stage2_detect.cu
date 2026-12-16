@@ -126,6 +126,16 @@ __global__ void ic_orientation_v1(
 
 }  // namespace
 
+void launch_fast9_harris_v1(const uint8_t* d_raw, float* d_score_map,
+                            int w, int h, int border, int fast_thresh,
+                            float harris_k, cudaStream_t stream) {
+    const dim3 block(16, 16);
+    const dim3 grid((w + 15) / 16, (h + 15) / 16);
+    fast9_harris_v1<<<grid, block, 0, stream>>>(
+        d_raw, d_score_map, w, h, border, fast_thresh, harris_k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t) {

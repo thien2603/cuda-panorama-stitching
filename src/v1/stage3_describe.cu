@@ -70,6 +70,24 @@ __global__ void rbrief_describe_v1(
 
 }  // namespace
 
+void launch_stage3_on_device(const PyramidMetaV1& meta, const float* d_lx, const float* d_ly,
+                             const int8_t* d_pattern, DeviceFeatures& out,
+                             cudaStream_t stream, double& out_kernel_ms) {
+    out_kernel_ms = 0.0;
+    if (out.n <= 0) return;
+
+    const int block1d = 128;
+    const int grid1d = (out.n + block1d - 1) / block1d;
+
+    CudaTimer timer;
+    timer.start(stream);
+    rbrief_describe_v1<<<grid1d, block1d, 0, stream>>>(
+        meta, d_lx, d_ly, out.angle, out.level,
+        d_pattern, out.desc, out.n);
+    CUDA_CHECK(cudaGetLastError());
+    out_kernel_ms = static_cast<double>(timer.stop(stream));
+}
+
 void run_stage3_describe(const PyramidGpuV1& pyr, const float* d_lx, const float* d_ly,
                          DeviceFeatures& out, StageTimings& t) {
     if (out.n <= 0) return;
@@ -85,15 +103,8 @@ void run_stage3_describe(const PyramidGpuV1& pyr, const float* d_lx, const float
     CUDA_CHECK(cudaMemcpy(d_pattern, &h_pattern[0][0], 256u * 4u * sizeof(int8_t), cudaMemcpyHostToDevice));
     t.h2d_transfer_ms += static_cast<double>(timer.stop());
 
-    const int block1d = 128;
-    const int grid1d = (out.n + block1d - 1) / block1d;
-
-    timer.start();
-    rbrief_describe_v1<<<grid1d, block1d>>>(
-        pyr.make_meta(), d_lx, d_ly, out.angle, out.level,
-        d_pattern, out.desc, out.n);
-    CUDA_CHECK(cudaGetLastError());
-    const double s3_ms = static_cast<double>(timer.stop());
+    double s3_ms = 0.0;
+    launch_stage3_on_device(pyr.make_meta(), d_lx, d_ly, d_pattern, out, nullptr, s3_ms);
 
     CUDA_CHECK(cudaFree(d_pattern));
 

@@ -77,20 +77,45 @@ struct GpuMatchV1 {
 void run_stage1_preproc(const ImageRGB& img, const StitchConfig& cfg,
                         PyramidGpuV1& pyr, StageTimings& t);
 
+// Reusable Stage 1 kernel launcher on caller-owned buffers & stream (used by V4 CachedWorkspace)
+void launch_stage1_on_device(const uint8_t* d_rgb, float* d_blur_tmp,
+                             const float* d_gauss_k,
+                             uint8_t* const* d_raw, uint8_t* const* d_smooth,
+                             const int* w, const int* h, int num_levels,
+                             cudaStream_t stream, double& out_kernel_ms);
+
 // Stage 2: FAST-9 + Harris 5x5 + 3x3 NMS compaction + 8x5 Top-K + IC orientation (global memory)
 // Outputs level-local keypoint coords (d_lx, d_ly) for Stage 3 descriptor extraction.
 void run_stage2_detect(const StitchConfig& cfg, const PyramidGpuV1& pyr,
                        DeviceFeatures& out, float*& d_lx, float*& d_ly,
                        StageTimings& t);
 
+// Reusable verbatim-OpenCV FAST-9 + Harris 5x5 launcher (shared by V1..V4)
+void launch_fast9_harris_v1(const uint8_t* d_raw, float* d_score_map,
+                            int w, int h, int border, int fast_thresh,
+                            float harris_k, cudaStream_t stream);
+
 // Stage 3: 256-bit rotated BRIEF descriptors directly into GPU DeviceFeatures (global memory)
 void run_stage3_describe(const PyramidGpuV1& pyr, const float* d_lx, const float* d_ly,
                          DeviceFeatures& out, StageTimings& t);
+
+// Reusable Stage 3 launcher on caller-owned d_pattern & stream (used by V4 CachedWorkspace)
+void launch_stage3_on_device(const PyramidMetaV1& meta, const float* d_lx, const float* d_ly,
+                             const int8_t* d_pattern, DeviceFeatures& out,
+                             cudaStream_t stream, double& out_kernel_ms);
 
 // Stage 4: Brute-force Hamming matching (__popc) + Lowe's ratio test (global memory)
 void run_stage4_match(const DeviceFeatures& fa, const DeviceFeatures& fb,
                       const StitchConfig& cfg, std::vector<GpuMatchV1>& out_matches,
                       StageTimings& t);
+
+// Reusable Stage 4 launcher on caller-owned GPU buffers (used by V4 CachedWorkspace)
+void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
+                             const StitchConfig& cfg,
+                             GpuMatchV1* d_matches, int* d_match_count,
+                             cudaStream_t stream,
+                             std::vector<GpuMatchV1>& out_matches,
+                             double& out_kernel_ms, double& out_d2h_ms);
 
 // Stage 5: GPU RANSAC 4-pt DLT + linear best-hypothesis scan + shared CPU DLT/LM refinement
 bool run_stage5_ransac(

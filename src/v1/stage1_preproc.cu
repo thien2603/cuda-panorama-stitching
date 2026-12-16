@@ -115,6 +115,36 @@ __global__ void downsample_bilinear_v1(
 
 }  // namespace
 
+void launch_stage1_on_device(const uint8_t* d_rgb, float* d_blur_tmp,
+                             const float* d_gauss_k,
+                             uint8_t* const* d_raw, uint8_t* const* d_smooth,
+                             const int* w, const int* h, int num_levels,
+                             cudaStream_t stream, double& out_kernel_ms) {
+    const dim3 block(16, 16);
+    CudaTimer timer;
+    timer.start(stream);
+    {
+        const dim3 grid0((w[0] + 15) / 16, (h[0] + 15) / 16);
+        rgb_to_gray_v1<<<grid0, block, 0, stream>>>(d_rgb, d_raw[0], w[0], h[0]);
+        CUDA_CHECK(cudaGetLastError());
+        gaussian_blur_h_v1<<<grid0, block, 0, stream>>>(d_raw[0], d_blur_tmp, d_gauss_k, w[0], h[0]);
+        CUDA_CHECK(cudaGetLastError());
+        gaussian_blur_v_v1<<<grid0, block, 0, stream>>>(d_blur_tmp, d_smooth[0], d_gauss_k, w[0], h[0]);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    for (int l = 1; l < num_levels; ++l) {
+        const dim3 gridl((w[l] + 15) / 16, (h[l] + 15) / 16);
+        downsample_bilinear_v1<<<gridl, block, 0, stream>>>(
+            d_smooth[l - 1], w[l - 1], h[l - 1], d_raw[l], w[l], h[l]);
+        CUDA_CHECK(cudaGetLastError());
+        gaussian_blur_h_v1<<<gridl, block, 0, stream>>>(d_raw[l], d_blur_tmp, d_gauss_k, w[l], h[l]);
+        CUDA_CHECK(cudaGetLastError());
+        gaussian_blur_v_v1<<<gridl, block, 0, stream>>>(d_blur_tmp, d_smooth[l], d_gauss_k, w[l], h[l]);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    out_kernel_ms = static_cast<double>(timer.stop(stream));
+}
+
 void run_stage1_preproc(const ImageRGB& img, const StitchConfig& cfg,
                         PyramidGpuV1& pyr, StageTimings& t) {
     pyr.release();
