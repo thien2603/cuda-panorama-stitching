@@ -1,7 +1,7 @@
 # CSC14120 – GPU-Accelerated Panorama Image Stitching (`V0`–`V4`)
 
 **Group 12:** Trần Danh Thiện (`23127120`), Thiều Quang Vinh (`23127143`)  
-**Dataset:** [Group12_Dataset](https://drive.google.com/drive/folders/1zMNtEITBWn4BPWN8vaGJaLTlltTXf_9F?usp=sharing)  
+**Dataset:** [Group12_Dataset](https://drive.google.com/file/d/1-l7cP-h0C1InRZH8OG9RyjPxz5yThUii/view?usp=sharing)  
 **Presentation Video (YouTube Unlisted):** `<INSERT_YOUTUBE_UNLISTED_LINK>`
 
 ---
