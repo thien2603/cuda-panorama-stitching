@@ -18,6 +18,7 @@
 #include "cuda_utils.cuh"
 #include "test/test_ransac.h"
 #include "versions.h"
+#include "vfront/midterm_cpu.h"
 
 #include <algorithm>
 #include <cctype>
@@ -249,6 +250,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> pos;
     int version = 0;
     int front_ver = -1;  // defaults to `version`
+    bool legacy_front_flag = false;
     int runs = 5;
     std::string save_h_path;
     std::string dump_feat_prefix;
@@ -268,6 +270,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cfg.num_levels = std::atoi(argv[i]);
+            legacy_front_flag = true;
         } else if (arg == "--detector") {
             const std::string mode = ++i < argc ? argv[i] : "";
             if (mode == "harris") cfg.fast_threshold = -1;
@@ -276,6 +279,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Expected --detector fast-harris or harris\n");
                 return 2;
             }
+            legacy_front_flag = true;
         } else if (arg == "--runs" && i + 1 < argc) {
             runs = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--save-h" && i + 1 < argc) {
@@ -295,6 +299,13 @@ int main(int argc, char** argv) {
     if (unit_test_ransac) {
         return run_unit_test_ransac(version);
     }
+
+    // Stages 1-3 of every version (V0-V4) run the midterm V0 algorithm (src/vfront/):
+    // 6-level pyramid, FAST-9 (t=14) + Harris, 4000 keypoints. Back-end settings are kept.
+    if (legacy_front_flag) {
+        std::fprintf(stderr, "Note: --levels/--detector are ignored; Stages 1-3 use the midterm V0 configuration.\n");
+    }
+    cfg = s123::midterm_config(cfg);
 
     if (pos.size() < 3) {
         print_usage(argv[0]);

@@ -85,110 +85,6 @@ bool run_stage5_v4(
 }  // namespace
 }  // namespace v4
 
-void front_v4(const ImageRGB& img, const StitchConfig& cfg,
-              DeviceFeatures& out, cudaStream_t stream, StageTimings& t) {
-    free_device_features(out);
-    out.width = img.width;
-    out.height = img.height;
-    if (img.empty()) return;
-
-    v4::PipelineCacheV4& cache = v4::get_pipeline_cache();
-    v4::FrontSlotV4& slot = v4::select_front_slot(cache, img);
-
-    int L = 0;
-    int w[helper::MAX_PYR_LEVELS] = {0};
-    int h[helper::MAX_PYR_LEVELS] = {0};
-    float scale[helper::MAX_PYR_LEVELS] = {1.0f};
-    size_t offsets[helper::MAX_PYR_LEVELS] = {0};
-    const size_t total_pyr_pixels = helper::compute_pyramid_geometry(
-        img.width, img.height, cfg, L, w, h, scale, offsets);
-
-    const size_t l0_pixels = static_cast<size_t>(w[0]) * static_cast<size_t>(h[0]);
-    const size_t cap_kps = static_cast<size_t>(std::max(1, cfg.max_keypoints));
-
-    // Reserve all reusable GPU buffers once (no cudaMalloc/cudaFree during steady-state runs)
-    slot.d_rgb.reserve(img.data.size());
-    slot.d_raw_flat.reserve(total_pyr_pixels);
-    slot.d_smooth_flat.reserve(total_pyr_pixels);
-    slot.d_blur_tmp.reserve(l0_pixels);
-    slot.d_score_map.reserve(l0_pixels);
-    slot.d_levels.reserve(static_cast<size_t>(L));
-    slot.d_cell_sizes.reserve(static_cast<size_t>(L) * v3::NUM_CELLS);
-    slot.d_level_offsets.reserve(static_cast<size_t>(L + 1));
-    slot.d_selected.reserve(cap_kps);
-    slot.d_lx.reserve(cap_kps);
-    slot.d_ly.reserve(cap_kps);
-
-    uint8_t* d_raw_ptrs[helper::MAX_PYR_LEVELS] = {nullptr};
-    uint8_t* d_smooth_ptrs[helper::MAX_PYR_LEVELS] = {nullptr};
-    for (int l = 0; l < L; ++l) {
-        d_raw_ptrs[l] = slot.d_raw_flat.ptr + offsets[l];
-        d_smooth_ptrs[l] = slot.d_smooth_flat.ptr + offsets[l];
-    }
-
-    std::vector<v3::LevelSpecV3> h_levels;
-    size_t total_key_slots = 0;
-    v3::build_level_specs(w, h, scale, d_raw_ptrs, d_smooth_ptrs, L, cfg,
-                          h_levels, total_key_slots);
-    slot.d_cell_keys.reserve(total_key_slots);
-
-    // Upload analytical Gaussian weights & BRIEF pattern once per workspace slot
-    if (!slot.constants_ready) {
-        float h_gauss_k[2 * GAUSSIAN_RADIUS + 1];
-        compute_gaussian_kernel_1d(GAUSSIAN_SIGMA, GAUSSIAN_RADIUS, h_gauss_k);
-        slot.d_gauss_k.reserve(2 * GAUSSIAN_RADIUS + 1);
-        CUDA_CHECK(cudaMemcpyAsync(slot.d_gauss_k.ptr, h_gauss_k, sizeof(h_gauss_k),
-                                   cudaMemcpyHostToDevice, stream));
-
-        int8_t h_pattern[256][4];
-        get_brief_pattern(h_pattern);
-        slot.d_pattern.reserve(256u * 4u);
-        CUDA_CHECK(cudaMemcpyAsync(slot.d_pattern.ptr, &h_pattern[0][0],
-                                   256u * 4u * sizeof(int8_t),
-                                   cudaMemcpyHostToDevice, stream));
-        slot.constants_ready = true;
-    }
-
-    // Allocate caller-owned DeviceFeatures (small: ~200 KB for 4000 kps)
-    helper::alloc_device_features(out, cap_kps);
-
-    // Single H2D RGB upload — retained in slot.d_rgb for zero-copy reuse in Stage 6!
-    CudaTimer timer;
-    timer.start(stream);
-    CUDA_CHECK(cudaMemcpyAsync(slot.d_rgb.ptr, img.data.data(), img.data.size(),
-                               cudaMemcpyHostToDevice, stream));
-    t.h2d_transfer_ms += static_cast<double>(timer.stop(stream));
-    slot.resident_host_ptr = img.data.data();
-    slot.resident_w = img.width;
-    slot.resident_h = img.height;
-
-    // Stage 1: L1-friendly separable Gaussian pyramid on cached buffers
-    double s1_ms = 0.0;
-    v1::launch_stage1_on_device(slot.d_rgb.ptr, slot.d_blur_tmp.ptr, slot.d_gauss_k.ptr,
-                                d_raw_ptrs, d_smooth_ptrs, w, h, L, stream, s1_ms);
-
-    // Stage 2: V3 100% on-GPU Bitonic Sort + Parallel Rank-Merge Top-K + IC orientation
-    double s2_ms = 0.0, s2_h2d_ms = 0.0, s2_d2h_ms = 0.0;
-    v3::launch_stage2_on_device(
-        cfg, h_levels, slot.d_levels.ptr, slot.d_score_map.ptr,
-        slot.d_cell_keys.ptr, slot.d_cell_sizes.ptr, slot.d_level_offsets.ptr,
-        slot.d_selected.ptr, out, slot.d_lx.ptr, slot.d_ly.ptr, stream,
-        s2_ms, s2_h2d_ms, s2_d2h_ms);
-
-    // Stage 3: rBRIEF descriptors using cached d_pattern
-    const helper::PyramidMeta meta = helper::make_pyramid_meta(d_smooth_ptrs, w, h, L);
-    double s3_ms = 0.0;
-    v1::launch_stage3_on_device(meta, slot.d_lx.ptr, slot.d_ly.ptr,
-                                slot.d_pattern.ptr, out, stream, s3_ms);
-
-    t.stage1_preproc_ms += s1_ms;
-    t.stage2_detect_ms += s2_ms;
-    t.stage3_describe_ms += s3_ms;
-    t.total_kernel_ms += (s1_ms + s2_ms + s3_ms);
-    t.h2d_transfer_ms += s2_h2d_ms;
-    t.d2h_transfer_ms += s2_d2h_ms;
-}
-
 void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
              const DeviceFeatures& fa, const DeviceFeatures& fb,
              const StitchConfig& cfg, StitchResult& res) {
@@ -274,6 +170,6 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
     res.message = "OK";
 }
 
-REGISTER_FRONT_VERSION(4, front_v4)
+// Front-end (Stages 1-3) of this version now lives in src/vfront/front.cu (midterm V0 algorithm).
 REGISTER_BACK_VERSION(4, back_v4)
 REGISTER_RANSAC_VERSION(4, v4::run_stage5_v4)

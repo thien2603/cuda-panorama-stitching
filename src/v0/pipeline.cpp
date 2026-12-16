@@ -4,33 +4,36 @@
  */
 
 #include "internal.h"
+#include "vfront/midterm_cpu.h"
 
 #include <cstring>
 #include <fstream>
 #include <vector>
 
-void front_v0(const ImageRGB& img, const StitchConfig& cfg,
+// Stages 1-3: midterm V0 (src/vfront/midterm_cpu.h), the reference for the CUDA front-ends V1-V4.
+void front_v0(const ImageRGB& img, const StitchConfig& cfg_in,
               FeatureSet& out, StageTimings& t) {
     out.width = img.width;
     out.height = img.height;
     out.kps.clear();
     out.descs.clear();
+    const StitchConfig cfg = s123::midterm_config(cfg_in);
 
     auto t1_s = v0::Clock::now();
-    std::vector<v0::PyramidLevel> pyr;
-    v0::build_pyramid(img, cfg, pyr);
+    std::vector<s123::PyramidLevel> pyr;
+    s123::build_pyramid(img, cfg, pyr);
     auto t1_e = v0::Clock::now();
     t.stage1_preproc_ms += v0::elapsed_ms(t1_s, t1_e);
 
     auto t2_s = v0::Clock::now();
-    v0::detect_keypoints(pyr, cfg, out.kps);
+    s123::detect_keypoints(pyr, cfg, out.kps);
     auto t2_e = v0::Clock::now();
     t.stage2_detect_ms += v0::elapsed_ms(t2_s, t2_e);
 
     auto t3_s = v0::Clock::now();
     int8_t pattern[256][4];
-    get_brief_pattern(pattern);
-    v0::compute_descriptors(pyr, out.kps, pattern, out.descs);
+    s123::get_brief_pattern_midterm(pattern);
+    s123::compute_descriptors(pyr, out.kps, pattern, out.descs);
     auto t3_e = v0::Clock::now();
     t.stage3_describe_ms += v0::elapsed_ms(t3_s, t3_e);
 }
