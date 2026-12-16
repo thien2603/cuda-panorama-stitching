@@ -1,10 +1,20 @@
 /**
  * @file v1/pipeline.cu
- * @brief V1 CUDA pipeline coordinator (Stages 1-6) and version registry hooks.
+ * @brief V1 Basic CUDA pipeline coordinator (Stages 1-6) and version registry hooks.
  */
 
 #include "internal.cuh"
 #include "helper/pipeline_common.cuh"
+
+void front_v1(const ImageRGB& img, const StitchConfig& cfg,
+              DeviceFeatures& out, cudaStream_t, StageTimings& t) {
+    helper::run_front_pipeline(
+        img, cfg, out, t, nullptr,
+        v1::launch_stage1,
+        v1::launch_stage2_detect,
+        v1::launch_stage2_topk_orient,
+        v1::launch_stage3);
+}
 
 void back_v1(const ImageRGB& img_a, const ImageRGB& img_b,
              const DeviceFeatures& fa, const DeviceFeatures& fb,
@@ -16,6 +26,6 @@ void back_v1(const ImageRGB& img_a, const ImageRGB& img_b,
         v1::run_stage6_warp_blend);
 }
 
-// Front-end (Stages 1-3) of this version now lives in src/vfront/front.cu (midterm V0 algorithm).
+REGISTER_FRONT_VERSION(1, front_v1)
 REGISTER_BACK_VERSION(1, back_v1)
 REGISTER_RANSAC_VERSION(1, v1::run_stage5_ransac)

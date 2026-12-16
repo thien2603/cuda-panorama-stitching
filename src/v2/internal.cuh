@@ -1,9 +1,11 @@
 /**
  * @file v2/internal.cuh
- * @brief V2 Memory-Hierarchy Optimization entry points (Stages 4 & 6 only; reuses V1 S1-S3, S5).
+ * @brief V2 Optimization entry points:
+ *        - Stage 1: __constant__ Gaussian weights (gaussian_blur_h/v_const)
+ *        - Stage 2: Bitonic Sort + 40-way Parallel Rank-Merge (512 threads/cell) + warp IC orientation
+ *        - Stage 3: Warp-per-keypoint rBRIEF (__ballot_sync), keeping keypoint count on GPU
  *        - Stage 4: Shared-memory tiled 256-bit Hamming matching (128x fewer global reads of desc_b)
- *        - Stage 6: __constant__ H_inv + __shared__ block privatization in gain_comp
- *                   + read-only texture/L1 cache (__ldg) & 32x8 coalesced warp_blend
+ *        - Stage 6: __constant__ H_inv + __shared__ block privatization + __ldg 32x8 warp_blend
  */
 
 #ifndef STITCH_V2_INTERNAL_CUH
@@ -13,12 +15,22 @@
 
 namespace v2 {
 
+// Stage 1 (V2): Grayscale/downsample + __constant__ 7-tap separable Gaussian blur
+void launch_stage1(helper::FrontWork& W, const StitchConfig& cfg, helper::PhaseEvents& ev);
+
+// Stage 2 (V2): On-GPU Bitonic Sort + 40-way Rank-Merge + warp-per-keypoint IC orientation
+void launch_stage2_topk_orient(helper::FrontWork& W, const StitchConfig& cfg,
+                               helper::PhaseEvents& ev);
+
+// Stage 3 (V2): Warp-per-keypoint rBRIEF (__ballot_sync) without pre-stage host sync
+void launch_stage3(helper::FrontWork& W, const StitchConfig& cfg,
+                   helper::PhaseEvents& ev, double ph_ms[helper::PH_COUNT]);
+
 // Stage 4 (V2): Shared-memory tiled brute-force Hamming matching (__popc) + Lowe's ratio test
 void run_stage4_match(const DeviceFeatures& fa, const DeviceFeatures& fb,
                       const StitchConfig& cfg, std::vector<helper::GpuMatch>& out_matches,
                       StageTimings& t);
 
-// Reusable Stage 4 launcher on caller-owned GPU buffers & stream (used by V2 & V4)
 void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
                              const StitchConfig& cfg,
                              helper::GpuMatch* d_matches, int* d_match_count,
@@ -30,7 +42,6 @@ void launch_stage4_on_device(const DeviceFeatures& fa, const DeviceFeatures& fb,
 void run_stage6_warp_blend(const ImageRGB& img_a, const ImageRGB& img_b,
                            bool h_ok, const StitchConfig& cfg, StitchResult& res);
 
-// Exposed Stage 6 launcher on resident GPU buffers (reused by V2 & V4)
 void launch_stage6_on_device(const uint8_t* d_img_a, int wa, int ha,
                              const uint8_t* d_img_b, int wb, int hb,
                              const double H_inv[9], int off_x, int off_y,

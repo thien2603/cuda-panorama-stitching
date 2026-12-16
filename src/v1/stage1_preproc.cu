@@ -1,17 +1,12 @@
 /**
  * @file v1/stage1_preproc.cu
- * @brief V1 Basic CUDA — Stage 1 (Preprocessing):
- *        Direct 1-thread-per-pixel GPU parallelization of V0 Stage 1 using global memory only.
- *          - rgb_to_gray_v1         : 2D 16x16, ITU-R BT.601 luma
- *          - gaussian_blur_h_v1     : 2D 16x16, 7-tap horizontal Gaussian (global mem)
- *          - gaussian_blur_v_v1     : 2D 16x16, 7-tap vertical Gaussian (global mem)
- *          - downsample_bilinear_v1 : 2D 16x16, half-pixel bilinear downsampling
+ * @brief V1 Stage 1 (Basic CUDA): Integer BT.601 grayscale, bilinear downsample,
+ *        and separable 7-tap Gaussian blur reading weights from global memory.
  */
 
 #include "internal.cuh"
 
 namespace v1 {
-namespace {
 
 __global__ void rgb_to_gray_v1(
     const uint8_t* __restrict__ rgb,
@@ -23,13 +18,7 @@ __global__ void rgb_to_gray_v1(
 
     const int idx = y * w + x;
     const int base = idx * 3;
-    const float r = static_cast<float>(rgb[base + 0]);
-    const float g = static_cast<float>(rgb[base + 1]);
-    const float b = static_cast<float>(rgb[base + 2]);
-    // ITU-R BT.601 luma formula: Y = 0.299 R + 0.587 G + 0.114 B (non-fused IEEE-754 to match CPU)
-    const float y_rg = __fadd_rn(__fmul_rn(0.299f, r), __fmul_rn(0.587f, g));
-    const float y_rgb = __fadd_rn(y_rg, __fmul_rn(0.114f, b));
-    const int lum = static_cast<int>(__fadd_rn(y_rgb, 0.5f));
+    const int lum = (77 * rgb[base] + 150 * rgb[base + 1] + 29 * rgb[base + 2] + 128) >> 8;
     gray[idx] = static_cast<uint8_t>(helper::clamp_i(lum, 0, 255));
 }
 
@@ -104,80 +93,30 @@ __global__ void downsample_bilinear_v1(
     dst[y * dw + x] = static_cast<uint8_t>(helper::clamp_i(iv, 0, 255));
 }
 
-}  // namespace
-
-void launch_stage1_on_device(const uint8_t* d_rgb, float* d_blur_tmp,
-                             const float* d_gauss_k,
-                             uint8_t* const* d_raw, uint8_t* const* d_smooth,
-                             const int* w, const int* h, int num_levels,
-                             cudaStream_t stream, double& out_kernel_ms) {
-    const dim3 block(16, 16);
-    CudaTimer timer;
-    timer.start(stream);
-    {
-        const dim3 grid0(helper::div_up(w[0], 16), helper::div_up(h[0], 16));
-        rgb_to_gray_v1<<<grid0, block, 0, stream>>>(d_rgb, d_raw[0], w[0], h[0]);
-        CUDA_CHECK(cudaGetLastError());
-        gaussian_blur_h_v1<<<grid0, block, 0, stream>>>(d_raw[0], d_blur_tmp, d_gauss_k, w[0], h[0]);
-        CUDA_CHECK(cudaGetLastError());
-        gaussian_blur_v_v1<<<grid0, block, 0, stream>>>(d_blur_tmp, d_smooth[0], d_gauss_k, w[0], h[0]);
-        CUDA_CHECK(cudaGetLastError());
+void launch_stage1_gray_or_down(helper::FrontWork& W, int l, helper::PhaseEvents& ev) {
+    const int w = W.w[l], h = W.h[l];
+    const dim3 block(FRONT_BX, FRONT_BY);
+    const dim3 grid(helper::div_up(w, FRONT_BX), helper::div_up(h, FRONT_BY));
+    if (l == 0) {
+        rgb_to_gray_v1<<<grid, block>>>(W.rgb, W.raw[0], w, h);
+    } else {
+        downsample_bilinear_v1<<<grid, block>>>(
+            W.smooth[l - 1], W.w[l - 1], W.h[l - 1], W.raw[l], w, h);
     }
-    for (int l = 1; l < num_levels; ++l) {
-        const dim3 gridl(helper::div_up(w[l], 16), helper::div_up(h[l], 16));
-        downsample_bilinear_v1<<<gridl, block, 0, stream>>>(
-            d_smooth[l - 1], w[l - 1], h[l - 1], d_raw[l], w[l], h[l]);
-        CUDA_CHECK(cudaGetLastError());
-        gaussian_blur_h_v1<<<gridl, block, 0, stream>>>(d_raw[l], d_blur_tmp, d_gauss_k, w[l], h[l]);
-        CUDA_CHECK(cudaGetLastError());
-        gaussian_blur_v_v1<<<gridl, block, 0, stream>>>(d_blur_tmp, d_smooth[l], d_gauss_k, w[l], h[l]);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    out_kernel_ms = static_cast<double>(timer.stop(stream));
+    ev.mark(helper::PH_S1);
 }
 
-void run_stage1_preproc(const ImageRGB& img, const StitchConfig& cfg,
-                        helper::PyramidGpu& pyr, StageTimings& t) {
-    pyr.release();
-    helper::compute_pyramid_geometry(
-        img.width, img.height, cfg, pyr.num_levels, pyr.w, pyr.h, pyr.scale);
-
-    const size_t rgb_bytes = img.data.size();
-    const size_t l0_pixels = static_cast<size_t>(pyr.w[0]) * static_cast<size_t>(pyr.h[0]);
-
-    uint8_t* d_rgb = nullptr;
-    float* d_blur_tmp = nullptr;
-    float* d_gauss_k = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_rgb, rgb_bytes));
-    CUDA_CHECK(cudaMalloc(&d_blur_tmp, l0_pixels * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_gauss_k, (2 * GAUSSIAN_RADIUS + 1) * sizeof(float)));
-
-    for (int l = 0; l < pyr.num_levels; ++l) {
-        const size_t n_pix = static_cast<size_t>(pyr.w[l]) * static_cast<size_t>(pyr.h[l]);
-        CUDA_CHECK(cudaMalloc(&pyr.d_raw[l], n_pix * sizeof(uint8_t)));
-        CUDA_CHECK(cudaMalloc(&pyr.d_smooth[l], n_pix * sizeof(uint8_t)));
+void launch_stage1(helper::FrontWork& W, const StitchConfig&, helper::PhaseEvents& ev) {
+    const dim3 block(FRONT_BX, FRONT_BY);
+    for (int l = 0; l < W.num_levels; ++l) {
+        const int w = W.w[l], h = W.h[l];
+        const dim3 grid(helper::div_up(w, FRONT_BX), helper::div_up(h, FRONT_BY));
+        launch_stage1_gray_or_down(W, l, ev);
+        gaussian_blur_h_v1<<<grid, block>>>(W.raw[l], W.tmp, W.weights, w, h);
+        ev.mark(helper::PH_S1);
+        gaussian_blur_v_v1<<<grid, block>>>(W.tmp, W.smooth[l], W.weights, w, h);
+        ev.mark(helper::PH_S1);
     }
-
-    float h_gauss_k[2 * GAUSSIAN_RADIUS + 1];
-    compute_gaussian_kernel_1d(GAUSSIAN_SIGMA, GAUSSIAN_RADIUS, h_gauss_k);
-
-    CudaTimer timer;
-    timer.start();
-    CUDA_CHECK(cudaMemcpy(d_rgb, img.data.data(), rgb_bytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_gauss_k, h_gauss_k, sizeof(h_gauss_k), cudaMemcpyHostToDevice));
-    t.h2d_transfer_ms += static_cast<double>(timer.stop());
-
-    double s1_ms = 0.0;
-    launch_stage1_on_device(d_rgb, d_blur_tmp, d_gauss_k,
-                            pyr.d_raw, pyr.d_smooth, pyr.w, pyr.h, pyr.num_levels,
-                            nullptr, s1_ms);
-
-    CUDA_CHECK(cudaFree(d_rgb));
-    CUDA_CHECK(cudaFree(d_blur_tmp));
-    CUDA_CHECK(cudaFree(d_gauss_k));
-
-    t.stage1_preproc_ms += s1_ms;
-    t.total_kernel_ms += s1_ms;
 }
 
 }  // namespace v1

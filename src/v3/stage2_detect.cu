@@ -1,413 +1,119 @@
 /**
  * @file v3/stage2_detect.cu
- * @brief V3 Stage 2 (Algorithmic Parallelism — 100% On-GPU Grid Top-K Selection):
- *        Eliminates V1/V2's D2H candidate transfer, CPU 8x5 Top-K sort, and H2D keypoint upload.
- *        - harris_response_v1    : optional FAST-9 gate + 5x5 Harris corner response (Harris & Stephens, 1988)
- *        - nms_bin_cells_v3      : 3x3 NMS packing 64-bit key (~float_as_uint(score)<<32 | pos)
- *                                  directly into 40 spatial cells (8x5) with bounds guard
- *        - bitonic_sort_cells_v3 : Batcher Bitonic Sort (1968) per cell (1 block / cell)
- *        - parallel_rank_merge_v3: Binary-search parallel 40-way rank merge
- *        - canonicalize_level_v3 : Shared-memory bitonic canonical sort per pyramid level
- *        - ic_orientation_v3     : Exact integer Intensity Centroid moments (Rublee et al., 2011)
+ * @brief V3 Stage 2: Splits FAST-9 and Harris 5x5 at the warp divergence boundary
+ *        (__ballot_sync compaction -> dense Harris -> warp-aggregated NMS via __match_any_sync).
  */
 
 #include "internal.cuh"
-#include "helper/keypoint_device.cuh"
-
-#include <algorithm>
-#include <vector>
+#include "helper/fast9.h"
 
 namespace v3 {
-namespace {
 
-constexpr int SORT_THREADS = 256;
+using helper::GRID_X;
+using helper::GRID_Y;
+using helper::NUM_CELLS;
+using helper::div_up;
 
-// 3x3 NMS directly binning into 8x5 cells with 64-bit deterministic sortable key:
-// Upper 32 bits: ~__float_as_uint(score) (descending positive float -> ascending uint32)
-// Lower 32 bits: y * w + x (row-major tie-break identical to V0)
-__global__ void nms_bin_cells_v3(
-    const float* __restrict__ score_map,
-    int w, int h, int border,
-    uint64_t* __restrict__ cell_keys,
-    int* __restrict__ cell_sizes,
+static constexpr unsigned FULL_MASK = 0xffffffffu;
+
+__global__ void fast_compact_v3(
+    const uint8_t* __restrict__ raw, int w, int h, int border, int thr,
+    uint32_t* __restrict__ cand, int* __restrict__ n_cand, int cap) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int lane = (threadIdx.y * blockDim.x + threadIdx.x) & 31;
+    const bool corner = x >= border && x < w - border && y >= border && y < h - border &&
+                        helper::fast9(raw + y * w + x, w, thr);
+
+    const unsigned mask = __ballot_sync(FULL_MASK, corner);
+    int base = 0;
+    if (lane == 0 && mask) base = atomicAdd(n_cand, __popc(mask));
+    base = __shfl_sync(FULL_MASK, base, 0);
+    if (corner) {
+        const int idx = base + __popc(mask & ((1u << lane) - 1u));
+        if (idx < cap) cand[idx] = static_cast<uint32_t>(y * w + x);
+    }
+}
+
+__global__ void harris_dense_v3(
+    const uint8_t* __restrict__ raw, int w,
+    const uint32_t* __restrict__ cand, const int* __restrict__ n_cand, int cap,
+    float* __restrict__ score_map, float harris_k) {
+    const int n = min(*n_cand, cap);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const uint32_t pos = cand[i];
+        const int x = static_cast<int>(pos % static_cast<uint32_t>(w));
+        const int y = static_cast<int>(pos / static_cast<uint32_t>(w));
+        const float r = helper::harris_score_5x5_dev(raw, w, x, y, harris_k);
+        if (r > 0.0f) score_map[pos] = r;
+    }
+}
+
+__global__ void nms_bin_cells_warp_v3(
+    const float* __restrict__ score_map, int w, int h, int border,
+    uint64_t* __restrict__ cell_keys, int* __restrict__ cell_sizes,
     int cell_cap) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x + border;
     const int y = blockIdx.y * blockDim.y + threadIdx.y + border;
-    if (x >= w - border || y >= h - border) return;
+    const int lane = (threadIdx.y * blockDim.x + threadIdx.x) & 31;
 
     float s = 0.0f;
-    if (!helper::is_nms3x3_max(score_map, w, x, y, s)) return;
-
-    const int avail_w = w - 2 * border;
-    const int avail_h = h - 2 * border;
-    int gx = ((x - border) * GRID_X) / avail_w;
-    int gy = ((y - border) * GRID_Y) / avail_h;
-    if (gx >= GRID_X) gx = GRID_X - 1;
-    if (gy >= GRID_Y) gy = GRID_Y - 1;
-    const int cell = gy * GRID_X + gx;
-
-    const int slot = atomicAdd(&cell_sizes[cell], 1);
-    if (slot < cell_cap) {
-        const uint32_t pos = static_cast<uint32_t>(y * w + x);
-        const uint64_t key = (static_cast<uint64_t>(~__float_as_uint(s)) << 32) |
-                             static_cast<uint64_t>(pos);
-        cell_keys[static_cast<size_t>(cell) * cell_cap + slot] = key;
+    const bool keep = x < w - border && y < h - border &&
+                      helper::is_nms3x3_max(score_map, w, x, y, s);
+    int cell = -1;
+    if (keep) {
+        const int avail_w = w - 2 * border, avail_h = h - 2 * border;
+        int gx = ((x - border) * GRID_X) / avail_w;
+        int gy = ((y - border) * GRID_Y) / avail_h;
+        if (gx >= GRID_X) gx = GRID_X - 1;
+        if (gy >= GRID_Y) gy = GRID_Y - 1;
+        cell = gy * GRID_X + gx;
     }
-}
 
-// Textbook Batcher (1968) Bitonic Sort over a single block
-__device__ void bitonic_sort_block(uint64_t* keys, int n) {
-    if (n <= 1) return;
-    int length = 1;
-    while (length < n) length <<= 1;
-
-    for (int i = n + threadIdx.x; i < length; i += blockDim.x) {
-        keys[i] = ~static_cast<uint64_t>(0);
-    }
-    __syncthreads();
-
-    for (int size = 2; size <= length; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            for (int i = threadIdx.x; i < (length >> 1); i += blockDim.x) {
-                const int a = 2 * i - (i & (stride - 1));
-                const int b = a + stride;
-                const uint64_t left = keys[a];
-                const uint64_t right = keys[b];
-                if ((left > right) == ((a & size) == 0)) {
-                    keys[a] = right;
-                    keys[b] = left;
-                }
-            }
-            __syncthreads();
+    const unsigned peers = __match_any_sync(FULL_MASK, cell);
+    if (keep) {
+        const int leader = __ffs(peers) - 1;
+        int base = 0;
+        if (lane == leader) base = atomicAdd(&cell_sizes[cell], __popc(peers));
+        base = __shfl_sync(peers, base, leader);
+        const int slot = base + __popc(peers & ((1u << lane) - 1u));
+        if (slot < cell_cap) {
+            const uint32_t pos = static_cast<uint32_t>(y * w + x);
+            cell_keys[static_cast<size_t>(cell) * cell_cap + slot] =
+                (static_cast<uint64_t>(~__float_as_uint(s)) << 32) | static_cast<uint64_t>(pos);
         }
     }
 }
 
-__global__ void compute_level_offsets_v3(
-    const LevelSpecV3* __restrict__ levels,
-    int num_levels,
-    int* __restrict__ cell_sizes,
-    int* __restrict__ out_offsets) {
-    int total = 0;
-    out_offsets[0] = 0;
-    for (int l = 0; l < num_levels; ++l) {
-        const int cap = levels[l].cell_cap;
-        int lvl_cnt = 0;
-        for (int c = 0; c < NUM_CELLS; ++c) {
-            int sz = cell_sizes[l * NUM_CELLS + c];
-            if (sz > cap) {
-                sz = cap;
-                cell_sizes[l * NUM_CELLS + c] = cap;
-            }
-            lvl_cnt += sz;
-        }
-        const int kept = (lvl_cnt < levels[l].quota) ? lvl_cnt : levels[l].quota;
-        total += kept;
-        out_offsets[l + 1] = total;
-    }
+void launch_stage2_harris_and_nms(helper::FrontWork& W, int l, const StitchConfig& cfg,
+                                  int num_sms, helper::PhaseEvents& ev) {
+    const int w = W.w[l], h = W.h[l], b = cfg.border_margin;
+    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
+    const dim3 inside(div_up(w - 2 * b, v1::FRONT_BX), div_up(h - 2 * b, v1::FRONT_BY));
+
+    harris_dense_v3<<<num_sms * 8, 128>>>(
+        W.raw[l], w, W.cand, W.ncand + l, static_cast<int>(W.px0), W.score, cfg.harris_k);
+    ev.mark(helper::PH_S2);
+    nms_bin_cells_warp_v3<<<inside, block>>>(
+        W.score, w, h, b, W.keys + W.specs[l].key_offset,
+        W.counts + l * NUM_CELLS, W.specs[l].cell_cap);
+    ev.mark(helper::PH_S2);
 }
 
-__global__ void bitonic_sort_cells_v3(
-    const LevelSpecV3* __restrict__ levels,
-    uint64_t* __restrict__ cell_keys,
-    const int* __restrict__ cell_sizes) {
-    const int gcell = blockIdx.x;
-    const int l = gcell / NUM_CELLS;
-    const int c = gcell % NUM_CELLS;
-    const LevelSpecV3 lvl = levels[l];
-    const int n = cell_sizes[gcell];
-    if (n <= 1) return;
-    bitonic_sort_block(
-        cell_keys + static_cast<size_t>(lvl.key_offset) + static_cast<size_t>(c) * lvl.cell_cap,
-        n);
-}
-
-__device__ __forceinline__ int count_before_sorted(
-    const uint64_t* __restrict__ row, int begin, int end, uint64_t key) {
-    int lo = begin;
-    int hi = end;
-    while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if (row[mid] < key) lo = mid + 1;
-        else hi = mid;
+void launch_stage2_detect(helper::FrontWork& W, const StitchConfig& cfg,
+                          int num_sms, helper::PhaseEvents& ev) {
+    const dim3 block(v1::FRONT_BX, v1::FRONT_BY);
+    const int b = cfg.border_margin;
+    for (int l = 0; l < W.num_levels; ++l) {
+        const int w = W.w[l], h = W.h[l];
+        const dim3 grid(div_up(w, v1::FRONT_BX), div_up(h, v1::FRONT_BY));
+        CUDA_CHECK(cudaMemsetAsync(W.score, 0, sizeof(float) * static_cast<size_t>(w) * static_cast<size_t>(h)));
+        ev.mark(helper::PH_S2);
+        fast_compact_v3<<<grid, block>>>(
+            W.raw[l], w, h, b, cfg.fast_threshold, W.cand, W.ncand + l, static_cast<int>(W.px0));
+        ev.mark(helper::PH_S2);
+        launch_stage2_harris_and_nms(W, l, cfg, num_sms, ev);
     }
-    return lo - begin;
-}
-
-// Parallel 40-way binary-search rank merge:
-// Pass 0 ranks primary per-cell quotas; Pass 1 ranks overflow refill elements.
-__global__ void parallel_rank_merge_v3(
-    const LevelSpecV3* __restrict__ levels,
-    const uint64_t* __restrict__ cell_keys,
-    const int* __restrict__ cell_sizes,
-    const int* __restrict__ level_offsets,
-    uint64_t* __restrict__ selected) {
-    const int l = blockIdx.x / NUM_CELLS;
-    const int cell = blockIdx.x % NUM_CELLS;
-    const LevelSpecV3 lvl = levels[l];
-    const int limit = level_offsets[l + 1] - level_offsets[l];
-    if (limit <= 0) return;
-
-    const int per_cell = max(1, helper::div_up(lvl.quota, NUM_CELLS));
-    const int* sizes = cell_sizes + l * NUM_CELLS;
-    const uint64_t* lists = cell_keys + static_cast<size_t>(lvl.key_offset);
-
-    __shared__ int s_ends[NUM_CELLS];
-    __shared__ int s_first_count;
-
-    if (threadIdx.x < NUM_CELLS) {
-        s_ends[threadIdx.x] = min(sizes[threadIdx.x], per_cell);
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        int sum = 0;
-        for (int c = 0; c < NUM_CELLS; ++c) sum += s_ends[c];
-        s_first_count = sum;
-    }
-    __syncthreads();
-
-    const int first_count = s_first_count;
-    const int refill = max(0, limit - first_count);
-    const int my_end = s_ends[cell];
-    const int my_n = min(sizes[cell], my_end + refill);
-
-    for (int i = threadIdx.x; i < my_n; i += blockDim.x) {
-        const uint64_t key = lists[static_cast<size_t>(cell) * lvl.cell_cap + i];
-        const bool is_overflow = (i >= my_end);
-        int rank = is_overflow ? first_count : 0;
-        for (int c = 0; c < NUM_CELLS && rank < limit; ++c) {
-            const int begin = is_overflow ? s_ends[c] : 0;
-            const int end = is_overflow ? min(sizes[c], begin + refill) : s_ends[c];
-            rank += count_before_sorted(lists + static_cast<size_t>(c) * lvl.cell_cap, begin, end, key);
-        }
-        if (rank < limit) {
-            selected[level_offsets[l] + rank] = key;
-        }
-    }
-}
-
-// Canonical per-level sort in shared memory -> exact (level asc, score desc, y asc, x asc)
-__global__ void canonicalize_level_v3(
-    uint64_t* __restrict__ selected,
-    const int* __restrict__ level_offsets) {
-    extern __shared__ uint64_t s_keys[];
-    const int start = level_offsets[blockIdx.x];
-    const int n = level_offsets[blockIdx.x + 1] - start;
-    if (n <= 1) return;
-
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        s_keys[i] = selected[start + i];
-    }
-    bitonic_sort_block(s_keys, n);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        selected[start + i] = s_keys[i];
-    }
-}
-
-// Exact integer Intensity Centroid orientation + SoA feature scatter
-__global__ void ic_orientation_scatter_v3(
-    const LevelSpecV3* __restrict__ levels,
-    const uint64_t* __restrict__ selected,
-    const int* __restrict__ level_offsets,
-    DeviceFeatures out,
-    float* __restrict__ out_lx,
-    float* __restrict__ out_ly) {
-    const int l = blockIdx.y;
-    const int start = level_offsets[l];
-    const int end = level_offsets[l + 1];
-    const int i = start + blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= end) return;
-
-    const LevelSpecV3 lvl = levels[l];
-    const uint64_t key = selected[i];
-    const uint32_t pos = static_cast<uint32_t>(key & 0xffffffffull);
-    const int x = static_cast<int>(pos % static_cast<uint32_t>(lvl.w));
-    const int y = static_cast<int>(pos / static_cast<uint32_t>(lvl.w));
-
-    out_lx[i] = static_cast<float>(x);
-    out_ly[i] = static_cast<float>(y);
-    out.x[i] = static_cast<float>(x) * lvl.scale;
-    out.y[i] = static_cast<float>(y) * lvl.scale;
-    out.score[i] = __uint_as_float(~static_cast<uint32_t>(key >> 32));
-    out.level[i] = l;
-    out.angle[i] = helper::compute_ic_angle(lvl.smooth, lvl.w, x, y);
-}
-
-}  // namespace
-
-void build_level_specs(const int* w, const int* h, const float* scale,
-                       uint8_t* const* d_raw, uint8_t* const* d_smooth,
-                       int num_levels, const StitchConfig& cfg,
-                       std::vector<LevelSpecV3>& out_specs,
-                       size_t& out_total_key_slots) {
-    out_specs.resize(static_cast<size_t>(num_levels));
-    std::vector<int> quotas;
-    helper::compute_level_quotas(w, h, num_levels, cfg.max_keypoints, quotas);
-
-    size_t key_off = 0;
-    for (int l = 0; l < num_levels; ++l) {
-        LevelSpecV3& sp = out_specs[l];
-        sp.w = w[l];
-        sp.h = h[l];
-        sp.scale = scale[l];
-        sp.raw = d_raw[l];
-        sp.smooth = d_smooth[l];
-        sp.quota = quotas[l];
-
-        // 3x3 NMS keeps at most 1 survivor per 2x2 block inside each 8x5 cell
-        const int max_per_cell = helper::div_up(w[l], 16) * helper::div_up(h[l], 10);
-        sp.cell_cap = std::max(64, helper::next_pow2(max_per_cell));
-        sp.key_offset = static_cast<int>(key_off);
-        key_off += static_cast<size_t>(NUM_CELLS) * static_cast<size_t>(sp.cell_cap);
-    }
-    out_total_key_slots = key_off;
-}
-
-void launch_stage2_on_device(
-    const StitchConfig& cfg,
-    const std::vector<LevelSpecV3>& h_levels,
-    LevelSpecV3* d_levels,
-    float* d_score_map,
-    uint64_t* d_cell_keys,
-    int* d_cell_sizes,
-    int* d_level_offsets,
-    uint64_t* d_selected,
-    DeviceFeatures& out,
-    float* d_lx,
-    float* d_ly,
-    cudaStream_t stream,
-    double& out_kernel_ms,
-    double& out_h2d_ms,
-    double& out_d2h_ms) {
-    out_kernel_ms = 0.0;
-    out_h2d_ms = 0.0;
-    out_d2h_ms = 0.0;
-
-    const int L = static_cast<int>(h_levels.size());
-    if (L <= 0) {
-        out.n = 0;
-        return;
-    }
-
-    int max_quota = 0;
-    for (int l = 0; l < L; ++l) max_quota = std::max(max_quota, h_levels[l].quota);
-
-    CudaTimer timer;
-    timer.start(stream);
-    CUDA_CHECK(cudaMemcpyAsync(d_levels, h_levels.data(),
-                               static_cast<size_t>(L) * sizeof(LevelSpecV3),
-                               cudaMemcpyHostToDevice, stream));
-    out_h2d_ms = static_cast<double>(timer.stop(stream));
-
-    const int border = cfg.border_margin;
-    const dim3 block2d(16, 16);
-
-    timer.start(stream);
-    CUDA_CHECK(cudaMemsetAsync(d_cell_sizes, 0,
-                               static_cast<size_t>(L) * NUM_CELLS * sizeof(int), stream));
-
-    for (int l = 0; l < L; ++l) {
-        const int w = h_levels[l].w;
-        const int h = h_levels[l].h;
-        if (w <= 2 * border + 4 || h <= 2 * border + 4) continue;
-
-        const int avail_w = w - 2 * border;
-        const int avail_h = h - 2 * border;
-        const dim3 grid_inner(helper::div_up(avail_w, 16), helper::div_up(avail_h, 16));
-
-        v1::launch_harris_response_v1(
-            h_levels[l].raw, d_score_map, w, h, border, cfg.fast_threshold, cfg.harris_k, stream);
-
-        nms_bin_cells_v3<<<grid_inner, block2d, 0, stream>>>(
-            d_score_map, w, h, border,
-            d_cell_keys + static_cast<size_t>(h_levels[l].key_offset),
-            d_cell_sizes + l * NUM_CELLS,
-            h_levels[l].cell_cap);
-        CUDA_CHECK(cudaGetLastError());
-    }
-
-    compute_level_offsets_v3<<<1, 1, 0, stream>>>(d_levels, L, d_cell_sizes, d_level_offsets);
-    CUDA_CHECK(cudaGetLastError());
-
-    bitonic_sort_cells_v3<<<L * NUM_CELLS, SORT_THREADS, 0, stream>>>(
-        d_levels, d_cell_keys, d_cell_sizes);
-    CUDA_CHECK(cudaGetLastError());
-
-    parallel_rank_merge_v3<<<L * NUM_CELLS, 128, 0, stream>>>(
-        d_levels, d_cell_keys, d_cell_sizes, d_level_offsets, d_selected);
-    CUDA_CHECK(cudaGetLastError());
-
-    const size_t canon_smem = static_cast<size_t>(helper::next_pow2(std::max(1, max_quota))) * sizeof(uint64_t);
-    canonicalize_level_v3<<<L, SORT_THREADS, canon_smem, stream>>>(d_selected, d_level_offsets);
-    CUDA_CHECK(cudaGetLastError());
-
-    const dim3 orient_grid(helper::div_up(max_quota, 128), L);
-    ic_orientation_scatter_v3<<<orient_grid, 128, 0, stream>>>(
-        d_levels, d_selected, d_level_offsets, out, d_lx, d_ly);
-    CUDA_CHECK(cudaGetLastError());
-    out_kernel_ms = static_cast<double>(timer.stop(stream));
-
-    // Transfer only 1 int (4 bytes) D2H to learn total selected keypoint count
-    int h_total = 0;
-    timer.start(stream);
-    CUDA_CHECK(cudaMemcpyAsync(&h_total, d_level_offsets + L, sizeof(int),
-                               cudaMemcpyDeviceToHost, stream));
-    out_d2h_ms = static_cast<double>(timer.stop(stream));
-    out.n = h_total;
-}
-
-void run_stage2_detect(const StitchConfig& cfg, const helper::PyramidGpu& pyr,
-                       DeviceFeatures& out, float*& d_lx, float*& d_ly,
-                       StageTimings& t) {
-    d_lx = nullptr;
-    d_ly = nullptr;
-    const int L = pyr.num_levels;
-    if (L <= 0) return;
-
-    std::vector<LevelSpecV3> h_levels;
-    size_t total_key_slots = 0;
-    build_level_specs(pyr.w, pyr.h, pyr.scale, pyr.d_raw, pyr.d_smooth,
-                      L, cfg, h_levels, total_key_slots);
-
-    const size_t l0_pixels = static_cast<size_t>(pyr.w[0]) * static_cast<size_t>(pyr.h[0]);
-    const size_t cap_kps = static_cast<size_t>(std::max(1, cfg.max_keypoints));
-
-    helper::alloc_device_features(out, cap_kps);
-    CUDA_CHECK(cudaMalloc(&d_lx, cap_kps * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_ly, cap_kps * sizeof(float)));
-
-    // Pack all 6 Stage-2 temporary arrays into 1 single 256B-aligned scratch allocation
-    const size_t off_levels   = 0u;
-    const size_t off_score    = off_levels   + helper::align256(static_cast<size_t>(L) * sizeof(LevelSpecV3));
-    const size_t off_keys     = off_score    + helper::align256(l0_pixels * sizeof(float));
-    const size_t off_sizes    = off_keys     + helper::align256(total_key_slots * sizeof(uint64_t));
-    const size_t off_offsets  = off_sizes    + helper::align256(static_cast<size_t>(L) * NUM_CELLS * sizeof(int));
-    const size_t off_selected = off_offsets  + helper::align256(static_cast<size_t>(L + 1) * sizeof(int));
-    const size_t total_scratch = off_selected + helper::align256(cap_kps * sizeof(uint64_t));
-
-    uint8_t* d_scratch = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_scratch, total_scratch));
-
-    auto* d_levels        = reinterpret_cast<LevelSpecV3*>(d_scratch + off_levels);
-    auto* d_score_map     = reinterpret_cast<float*>(d_scratch + off_score);
-    auto* d_cell_keys     = reinterpret_cast<uint64_t*>(d_scratch + off_keys);
-    auto* d_cell_sizes    = reinterpret_cast<int*>(d_scratch + off_sizes);
-    auto* d_level_offsets = reinterpret_cast<int*>(d_scratch + off_offsets);
-    auto* d_selected      = reinterpret_cast<uint64_t*>(d_scratch + off_selected);
-
-    double s2_kernel_ms = 0.0, s2_h2d_ms = 0.0, s2_d2h_ms = 0.0;
-    launch_stage2_on_device(
-        cfg, h_levels, d_levels, d_score_map, d_cell_keys, d_cell_sizes,
-        d_level_offsets, d_selected, out, d_lx, d_ly, nullptr,
-        s2_kernel_ms, s2_h2d_ms, s2_d2h_ms);
-
-    CUDA_CHECK(cudaFree(d_scratch));
-
-    t.stage2_detect_ms += s2_kernel_ms;
-    t.total_kernel_ms += s2_kernel_ms;
-    t.h2d_transfer_ms += s2_h2d_ms;
-    t.d2h_transfer_ms += s2_d2h_ms;
 }
 
 }  // namespace v3

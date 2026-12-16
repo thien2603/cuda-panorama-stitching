@@ -1,58 +1,57 @@
 /**
  * @file v0/stage2_detect.cpp
- * @brief V0 Stage 2 (CPU): optional FAST-9 gate + 5x5 Harris corner response (Harris & Stephens, 1988),
- *        3x3 NMS, 8x5 grid-stratified Top-K, and Intensity Centroid orientation
- *        (Rublee et al., 2011).
+ * @brief V0 Stage 2 (CPU): FAST-9 corner gate (helper::fast9) + Harris 5x5 response +
+ *        3x3 NMS + 8x5 spatial-grid Top-K selection + Intensity Centroid orientation.
  */
 
-#include "helper/fast9.h"
 #include "internal.h"
+#include "helper/fast9.h"
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace v0 {
 namespace {
 
+inline bool is_fast9_corner(const uint8_t* img, int w, int x, int y, int thresh) {
+    return helper::fast9(img + y * w + x, w, thresh);
+}
+
 inline float harris_score_5x5(const uint8_t* img, int w, int x, int y, float harris_k) {
-    // 5x5 structure tensor Harris response R = det(M) - k * tr(M)^2 (Harris & Stephens, 1988).
-    // Factoring 0.5 out of central differences gives exact integer sums and 0.5^4 = 0.0625.
-    int sxx = 0, syy = 0, sxy = 0;
+    float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
     for (int dy = -2; dy <= 2; ++dy) {
         const uint8_t* r_prev = img + (y + dy - 1) * w;
         const uint8_t* r_curr = img + (y + dy) * w;
         const uint8_t* r_next = img + (y + dy + 1) * w;
         for (int dx = -2; dx <= 2; ++dx) {
             const int xx = x + dx;
-            const int dix = static_cast<int>(r_curr[xx + 1]) - static_cast<int>(r_curr[xx - 1]);
-            const int diy = static_cast<int>(r_next[xx]) - static_cast<int>(r_prev[xx]);
-            sxx += dix * dix;
-            syy += diy * diy;
-            sxy += dix * diy;
+            const float ix = 0.5f * (static_cast<float>(r_curr[xx + 1]) - static_cast<float>(r_curr[xx - 1]));
+            const float iy = 0.5f * (static_cast<float>(r_next[xx]) - static_cast<float>(r_prev[xx]));
+            sxx += ix * ix;
+            syy += iy * iy;
+            sxy += ix * iy;
         }
     }
-    const int64_t det_i = static_cast<int64_t>(sxx) * syy - static_cast<int64_t>(sxy) * sxy;
-    const int64_t tr_i  = static_cast<int64_t>(sxx) + syy;
-    const double det_d  = static_cast<double>(det_i);
-    const double tr2_d  = static_cast<double>(tr_i * tr_i);
-    return static_cast<float>(0.0625 * (det_d - static_cast<double>(harris_k) * tr2_d));
+    const float det = sxx * syy - sxy * sxy;
+    const float tr = sxx + syy;
+    return det - harris_k * tr * tr;
 }
 
 inline float compute_ic_angle(const uint8_t* smooth, int w, int x, int y) {
-    // Intensity centroid moments over circular ORB patch (radius = 15 -> 31x31) (Rublee et al., 2011)
+    float m10 = 0.0f;
+    float m01 = 0.0f;
     const int r2 = ORB_PATCH_RADIUS * ORB_PATCH_RADIUS;
-    int m10 = 0;
-    int m01 = 0;
     for (int dy = -ORB_PATCH_RADIUS; dy <= ORB_PATCH_RADIUS; ++dy) {
         const uint8_t* row = smooth + (y + dy) * w;
         const int max_dx = static_cast<int>(std::sqrt(static_cast<float>(r2 - dy * dy)));
         for (int dx = -max_dx; dx <= max_dx; ++dx) {
-            const int val = static_cast<int>(row[x + dx]);
-            m10 += dx * val;
-            m01 += dy * val;
+            const float val = static_cast<float>(row[x + dx]);
+            m10 += static_cast<float>(dx) * val;
+            m01 += static_cast<float>(dy) * val;
         }
     }
-    return static_cast<float>(std::atan2(static_cast<double>(m01), static_cast<double>(m10)));
+    return std::atan2(m01, m10);
 }
 
 }  // namespace
@@ -64,7 +63,6 @@ void detect_keypoints(
     out_kps.clear();
     const int L = static_cast<int>(pyr.size());
 
-    // Allocate keypoint budget per level proportional to level area
     double total_area = 0.0;
     for (int l = 0; l < L; ++l) {
         total_area += static_cast<double>(pyr[l].w) * pyr[l].h;
@@ -79,18 +77,12 @@ void detect_keypoints(
     level_quota[0] += (cfg.max_keypoints - assigned);
 
     const int border = cfg.border_margin;
-    const int grid_x = 8;
-    const int grid_y = 5;
-    const int num_cells = grid_x * grid_y;
+    constexpr int grid_x = 8;
+    constexpr int grid_y = 5;
+    constexpr int num_cells = grid_x * grid_y;
 
     std::vector<float> score_map;
     std::vector<std::vector<Keypoint>> cells(num_cells);
-
-    auto by_score_desc = [](const Keypoint& a, const Keypoint& b) {
-        if (a.score != b.score) return a.score > b.score;
-        if (a.ly != b.ly) return a.ly < b.ly;
-        return a.lx < b.lx;
-    };
 
     for (int l = 0; l < L; ++l) {
         const int w = pyr[l].w;
@@ -100,14 +92,14 @@ void detect_keypoints(
         score_map.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
         const uint8_t* raw = pyr[l].raw.data();
 
-        // Pass 1: optional FAST-9 gate + 5x5 Harris corner response R = det(M) - k * tr(M)^2
+        // Pass 1: FAST-9 + Harris 5x5 response
         for (int y = border; y < h - border; ++y) {
             for (int x = border; x < w - border; ++x) {
-                if (cfg.fast_threshold >= 0 &&
-                    !helper::fast9(raw + y * w + x, w, cfg.fast_threshold)) continue;
-                const float r = harris_score_5x5(raw, w, x, y, cfg.harris_k);
-                if (r > 0.0f) {
-                    score_map[y * w + x] = r;
+                if (is_fast9_corner(raw, w, x, y, cfg.fast_threshold)) {
+                    const float r = harris_score_5x5(raw, w, x, y, cfg.harris_k);
+                    if (r > 0.0f) {
+                        score_map[y * w + x] = r;
+                    }
                 }
             }
         }
@@ -148,14 +140,16 @@ void detect_keypoints(
         std::vector<Keypoint> overflow;
         level_kept.reserve(static_cast<size_t>(quota));
 
+        auto by_score_desc = [](const Keypoint& a, const Keypoint& b) {
+            return a.score > b.score;
+        };
+
         for (int c = 0; c < num_cells; ++c) {
             auto& bucket = cells[c];
             if (bucket.empty()) continue;
             std::sort(bucket.begin(), bucket.end(), by_score_desc);
             const int take = std::min(per_cell, static_cast<int>(bucket.size()));
-            for (int i = 0; i < take; ++i) {
-                level_kept.push_back(bucket[i]);
-            }
+            for (int i = 0; i < take; ++i) level_kept.push_back(bucket[i]);
             for (size_t i = static_cast<size_t>(take); i < bucket.size(); ++i) {
                 overflow.push_back(bucket[i]);
             }
@@ -167,13 +161,14 @@ void detect_keypoints(
         } else if (static_cast<int>(level_kept.size()) < quota && !overflow.empty()) {
             const int need = quota - static_cast<int>(level_kept.size());
             if (static_cast<int>(overflow.size()) > need) {
-                std::partial_sort(overflow.begin(), overflow.begin() + need, overflow.end(), by_score_desc);
+                std::partial_sort(overflow.begin(), overflow.begin() + need,
+                                  overflow.end(), by_score_desc);
                 overflow.resize(static_cast<size_t>(need));
             }
             level_kept.insert(level_kept.end(), overflow.begin(), overflow.end());
         }
 
-        // Pass 4: Intensity centroid orientation for selected keypoints
+        // Pass 4: Intensity Centroid orientation for selected keypoints
         const uint8_t* smooth = pyr[l].smooth.data();
         for (auto& kp : level_kept) {
             kp.angle = compute_ic_angle(
@@ -182,7 +177,7 @@ void detect_keypoints(
         }
     }
 
-    // Canonical deterministic ordering across CPU and GPU versions (D4)
+    // Canonical ordering: (level asc, score desc, y asc, x asc)
     std::sort(out_kps.begin(), out_kps.end(), [](const Keypoint& a, const Keypoint& b) {
         if (a.level != b.level) return a.level < b.level;
         if (a.score != b.score) return a.score > b.score;

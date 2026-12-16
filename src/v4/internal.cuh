@@ -1,11 +1,10 @@
 /**
  * @file v4/internal.cuh
- * @brief V4 Pipeline & System-Level Optimization:
- *        - Persistent CachedWorkspace (DeviceBuffer<T>::reserve) for Front & Back stages,
- *          eliminating per-run cudaMalloc/cudaFree overhead
- *        - Dual CUDA stream slots (slot 0 for Image A, slot 1 for Image B)
- *        - Zero-redundant-upload RGB: Stage 6 directly reuses resident d_rgb uploaded in Stage 1
- *        - Keeps all V2 (memory hierarchy) and V3 (algorithmic parallelism) kernels intact.
+ * @brief V4 System & DRAM-Traffic Optimization:
+ *        - Stage 1: Fused shared-memory gray/downsample + separable Gaussian (no DRAM float tmp)
+ *        - Stage 2: FAST-9 zeros score_map inline (eliminating separate cudaMemset)
+ *        - Pipeline: Persistent CachedWorkspace (DeviceBuffer<T>::reserve) + resident GPU RGB
+ *                    reused directly from Stage 1 in Stage 6 (zero duplicate H2D).
  */
 
 #ifndef STITCH_V4_INTERNAL_CUH
@@ -43,25 +42,9 @@ struct DeviceBuffer {
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 };
 
-// Per-image Front-end persistent GPU workspace (2 slots: Image A and Image B)
+// Resident RGB slot uploaded in Stage 1 (2 slots: Image A and Image B) for direct Stage 6 reuse
 struct FrontSlotV4 {
     DeviceBuffer<uint8_t> d_rgb;
-    DeviceBuffer<uint8_t> d_raw_flat;
-    DeviceBuffer<uint8_t> d_smooth_flat;
-    DeviceBuffer<float> d_blur_tmp;
-    DeviceBuffer<float> d_score_map;
-    DeviceBuffer<v3::LevelSpecV3> d_levels;
-    DeviceBuffer<uint64_t> d_cell_keys;
-    DeviceBuffer<int> d_cell_sizes;
-    DeviceBuffer<int> d_level_offsets;
-    DeviceBuffer<uint64_t> d_selected;
-    DeviceBuffer<float> d_lx;
-    DeviceBuffer<float> d_ly;
-    DeviceBuffer<float> d_gauss_k;
-    DeviceBuffer<int8_t> d_pattern;
-    bool constants_ready = false;
-
-    // Resident RGB identity metadata for zero-redundant-upload reuse in Stage 6
     const uint8_t* resident_host_ptr = nullptr;
     int resident_w = 0;
     int resident_h = 0;
@@ -97,6 +80,13 @@ struct PipelineCacheV4 {
 };
 
 PipelineCacheV4& get_pipeline_cache();
+
+// Stage 1 (V4): Shared-memory fused gray/downsample + 7-tap Gaussian (zero DRAM tmp buffer)
+void launch_stage1(helper::FrontWork& W, const StitchConfig& cfg, helper::PhaseEvents& ev);
+
+// Stage 2 (V4): Coalesced score_map zeroing inside FAST-9 compaction + V3 dense Harris & warp NMS
+void launch_stage2_detect(helper::FrontWork& W, const StitchConfig& cfg,
+                          int num_sms, helper::PhaseEvents& ev);
 
 }  // namespace v4
 

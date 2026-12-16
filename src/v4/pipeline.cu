@@ -26,15 +26,6 @@ PipelineCacheV4& get_pipeline_cache() {
 
 namespace {
 
-FrontSlotV4& select_front_slot(PipelineCacheV4& cache, const ImageRGB& img) {
-    const uint8_t* hptr = img.data.data();
-    if (cache.front_slots[0].resident_host_ptr == hptr) return cache.front_slots[0];
-    if (cache.front_slots[1].resident_host_ptr == hptr) return cache.front_slots[1];
-    FrontSlotV4& slot = cache.front_slots[cache.next_slot & 1];
-    cache.next_slot = (cache.next_slot + 1) & 1;
-    return slot;
-}
-
 const uint8_t* find_resident_rgb(const PipelineCacheV4& cache, const ImageRGB& img) {
     const uint8_t* hptr = img.data.data();
     for (int s = 0; s < 2; ++s) {
@@ -170,6 +161,28 @@ void back_v4(const ImageRGB& img_a, const ImageRGB& img_b,
     res.message = "OK";
 }
 
-// Front-end (Stages 1-3) of this version now lives in src/vfront/front.cu (midterm V0 algorithm).
+void front_v4(const ImageRGB& img, const StitchConfig& cfg,
+              DeviceFeatures& out, cudaStream_t, StageTimings& t) {
+    v4::PipelineCacheV4& cache = v4::get_pipeline_cache();
+    const uint8_t* hp = img.data.data();
+    v4::FrontSlotV4* slot = (cache.front_slots[0].resident_host_ptr == hp) ? &cache.front_slots[0]
+                          : (cache.front_slots[1].resident_host_ptr == hp) ? &cache.front_slots[1] : nullptr;
+    if (!slot) {
+        slot = &cache.front_slots[cache.next_slot & 1];
+        cache.next_slot = (cache.next_slot + 1) & 1;
+    }
+    slot->d_rgb.reserve(img.data.size());
+    helper::run_front_pipeline(
+        img, cfg, out, t, slot->d_rgb.ptr,
+        v4::launch_stage1,
+        v4::launch_stage2_detect,
+        v2::launch_stage2_topk_orient,
+        v2::launch_stage3);
+    slot->resident_host_ptr = hp;
+    slot->resident_w = img.width;
+    slot->resident_h = img.height;
+}
+
+REGISTER_FRONT_VERSION(4, front_v4)
 REGISTER_BACK_VERSION(4, back_v4)
 REGISTER_RANSAC_VERSION(4, v4::run_stage5_v4)

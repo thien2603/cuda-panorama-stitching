@@ -1,14 +1,11 @@
 /**
  * @file v1/stage3_describe.cu
- * @brief V1 Basic CUDA — Stage 3 (Descriptor Extraction):
- *        Direct 1-thread-per-keypoint 256-bit rotated BRIEF (Calonder et al., 2010;
- *        Rublee et al., 2011) reading the sampling pattern from global memory.
+ * @brief V1 Stage 3 (Basic CUDA): 1-thread-per-keypoint 256-bit rotated BRIEF descriptor.
  */
 
 #include "internal.cuh"
 
 namespace v1 {
-namespace {
 
 __global__ void rbrief_describe_v1(
     helper::PyramidMeta pyr,
@@ -54,9 +51,7 @@ __global__ void rbrief_describe_v1(
             rx2 = helper::clamp_i(rx2, 0, w - 1);
             ry2 = helper::clamp_i(ry2, 0, h - 1);
 
-            const uint8_t v1 = img[ry1 * w + rx1];
-            const uint8_t v2 = img[ry2 * w + rx2];
-            if (v1 < v2) {
+            if (img[ry1 * w + rx1] < img[ry2 * w + rx2]) {
                 bits |= (1u << bit);
             }
         }
@@ -64,48 +59,21 @@ __global__ void rbrief_describe_v1(
     }
 }
 
-}  // namespace
+void launch_stage3(helper::FrontWork& W, const StitchConfig&,
+                   helper::PhaseEvents& ev, double ph_ms[helper::PH_COUNT]) {
+    // V1 syncs keypoint count back to host to size the Stage 3 launch grid
+    ev.finish(ph_ms);
+    auto t0 = std::chrono::high_resolution_clock::now();
+    CUDA_CHECK(cudaMemcpy(&W.n, W.off + W.num_levels, sizeof(int), cudaMemcpyDeviceToHost));
+    ph_ms[helper::PH_D2H] += std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - t0).count();
 
-void launch_stage3_on_device(const helper::PyramidMeta& meta, const float* d_lx, const float* d_ly,
-                             const int8_t* d_pattern, DeviceFeatures& out,
-                             cudaStream_t stream, double& out_kernel_ms) {
-    out_kernel_ms = 0.0;
-    if (out.n <= 0) return;
-
-    const int block1d = 128;
-    const int grid1d = helper::div_up(out.n, block1d);
-
-    CudaTimer timer;
-    timer.start(stream);
-    rbrief_describe_v1<<<grid1d, block1d, 0, stream>>>(
-        meta, d_lx, d_ly, out.angle, out.level,
-        d_pattern, out.desc, out.n);
-    CUDA_CHECK(cudaGetLastError());
-    out_kernel_ms = static_cast<double>(timer.stop(stream));
-}
-
-void run_stage3_describe(const helper::PyramidGpu& pyr, const float* d_lx, const float* d_ly,
-                         DeviceFeatures& out, StageTimings& t) {
-    if (out.n <= 0) return;
-
-    int8_t h_pattern[256][4];
-    get_brief_pattern(h_pattern);
-
-    int8_t* d_pattern = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_pattern, 256u * 4u * sizeof(int8_t)));
-
-    CudaTimer timer;
-    timer.start();
-    CUDA_CHECK(cudaMemcpy(d_pattern, &h_pattern[0][0], 256u * 4u * sizeof(int8_t), cudaMemcpyHostToDevice));
-    t.h2d_transfer_ms += static_cast<double>(timer.stop());
-
-    double s3_ms = 0.0;
-    launch_stage3_on_device(pyr.make_meta(), d_lx, d_ly, d_pattern, out, nullptr, s3_ms);
-
-    CUDA_CHECK(cudaFree(d_pattern));
-
-    t.stage3_describe_ms += s3_ms;
-    t.total_kernel_ms += s3_ms;
+    ev.begin();
+    if (W.n > 0) {
+        rbrief_describe_v1<<<helper::div_up(W.n, 128), 128>>>(
+            W.meta, W.lx, W.ly, W.f.angle, W.f.level, W.pat, W.f.desc, W.n);
+    }
+    ev.mark(helper::PH_S3);
 }
 
 }  // namespace v1

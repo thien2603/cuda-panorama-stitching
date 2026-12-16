@@ -1,7 +1,8 @@
 /**
  * @file helper/keypoint_device.cuh
- * @brief Shared Stage 2 Keypoint Detection primitives (used by V1 and V3):
- *        - Area-proportional per-level keypoint quota allocation
+ * @brief Shared Stage 2 Keypoint Detection primitives (used across V1-V4):
+ *        - 8x5 grid metadata (LevelSpec) & level quota / cell-capacity allocation
+ *        - Bit-exact IEEE-754 5x5 Harris corner response (no FMA contraction)
  *        - Deterministic 3x3 Non-Maximum Suppression check
  *        - Exact integer-moment Intensity Centroid orientation (Rublee et al., 2011)
  */
@@ -10,6 +11,7 @@
 #define STITCH_HELPER_KEYPOINT_DEVICE_CUH
 
 #include "common.h"
+#include "helper/math_device.cuh"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -18,6 +20,22 @@
 #include <vector>
 
 namespace helper {
+
+static constexpr int GRID_X = 8;
+static constexpr int GRID_Y = 5;
+static constexpr int NUM_CELLS = GRID_X * GRID_Y;
+
+// Metadata per pyramid level for GPU-side 8x5 cell bucketing & Top-K selection
+struct LevelSpec {
+    int w;
+    int h;
+    int quota;
+    int key_offset;
+    int cell_cap;
+    float scale;
+    const uint8_t* raw;
+    const uint8_t* smooth;
+};
 
 // Distribute max_keypoints across pyramid levels proportionally to level area
 inline void compute_level_quotas(const int* w, const int* h, int num_levels,
@@ -37,6 +55,59 @@ inline void compute_level_quotas(const int* w, const int* h, int num_levels,
         assigned += out_quotas[l];
     }
     out_quotas[0] += (max_keypoints - assigned);
+}
+
+// Compute per-level 8x5 cell capacity and total 64-bit key slots
+inline void build_level_specs(const int* w, const int* h, const float* scale,
+                              uint8_t* const* d_raw, uint8_t* const* d_smooth,
+                              int num_levels, const StitchConfig& cfg,
+                              std::vector<LevelSpec>& out_specs,
+                              size_t& out_total_key_slots) {
+    out_specs.resize(static_cast<size_t>(num_levels));
+    std::vector<int> quotas;
+    compute_level_quotas(w, h, num_levels, cfg.max_keypoints, quotas);
+
+    size_t key_off = 0;
+    for (int l = 0; l < num_levels; ++l) {
+        LevelSpec& sp = out_specs[l];
+        sp.w = w[l];
+        sp.h = h[l];
+        sp.scale = scale[l];
+        sp.raw = d_raw[l];
+        sp.smooth = d_smooth[l];
+        sp.quota = quotas[l];
+
+        // 3x3 NMS keeps at most 1 survivor per 2x2 block inside each 8x5 cell
+        const int max_per_cell = div_up(w[l], 16) * div_up(h[l], 10);
+        sp.cell_cap = std::max(64, next_pow2(max_per_cell));
+        sp.key_offset = static_cast<int>(key_off);
+        key_off += static_cast<size_t>(NUM_CELLS) * static_cast<size_t>(sp.cell_cap);
+    }
+    out_total_key_slots = key_off;
+}
+
+// 5x5 Harris corner score using explicit IEEE-754 non-fused ops (matches V0 bit-for-bit)
+__device__ __forceinline__ float harris_score_5x5_dev(
+    const uint8_t* __restrict__ img, int w, int x, int y, float harris_k) {
+    float sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        const uint8_t* r_prev = img + (y + dy - 1) * w;
+        const uint8_t* r_curr = img + (y + dy) * w;
+        const uint8_t* r_next = img + (y + dy + 1) * w;
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int xx = x + dx;
+            const float ix = __fmul_rn(0.5f, __fsub_rn(static_cast<float>(r_curr[xx + 1]),
+                                                       static_cast<float>(r_curr[xx - 1])));
+            const float iy = __fmul_rn(0.5f, __fsub_rn(static_cast<float>(r_next[xx]),
+                                                       static_cast<float>(r_prev[xx])));
+            sxx = __fadd_rn(sxx, __fmul_rn(ix, ix));
+            syy = __fadd_rn(syy, __fmul_rn(iy, iy));
+            sxy = __fadd_rn(sxy, __fmul_rn(ix, iy));
+        }
+    }
+    const float det = __fsub_rn(__fmul_rn(sxx, syy), __fmul_rn(sxy, sxy));
+    const float tr = __fadd_rn(sxx, syy);
+    return __fsub_rn(det, __fmul_rn(__fmul_rn(harris_k, tr), tr));
 }
 
 // Deterministic 3x3 NMS check (strict '>' for upper-left neighbors, '>=' for lower-right)

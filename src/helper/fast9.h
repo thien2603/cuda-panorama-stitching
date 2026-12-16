@@ -7,12 +7,12 @@ namespace helper {
 __host__ __device__
 #endif
 inline bool fast9(const uint8_t* p, int w, int threshold) {
-    // Caller guarantees a 3-pixel margin. Any arc of nine contains at
-    // least two cardinal samples of the same polarity, sometimes only two.
+    // Caller guarantees a 3-pixel margin. Quick 3-of-4 cardinal rejection test
+    // matching V0 reference (midterm_cpu.h).
     const int high = *p + threshold, low = *p - threshold;
     const int a = p[-3*w], b = p[3], c = p[3*w], d = p[-3];
-    if ((a > high) + (b > high) + (c > high) + (d > high) < 2 &&
-        (a < low)  + (b < low)  + (c < low)  + (d < low)  < 2) return false;
+    if ((a > high) + (b > high) + (c > high) + (d > high) < 3 &&
+        (a < low)  + (b < low)  + (c < low)  + (d < low)  < 3) return false;
 
     const int dx[] = {0,1,2,3,3,3,2,1,0,-1,-2,-3,-3,-3,-2,-1};
     const int dy[] = {-3,-3,-2,-1,0,1,2,3,3,3,2,1,0,-1,-2,-3};

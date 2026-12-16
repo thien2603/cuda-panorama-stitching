@@ -1,6 +1,6 @@
 /**
  * @file v0/stage3_describe.cpp
- * @brief V0 Stage 3 (CPU): 256-bit rotated BRIEF binary descriptor extraction [R7, R8].
+ * @brief V0 Stage 3 (CPU): 256-bit rotated BRIEF binary descriptors packed into 8 x uint32_t.
  */
 
 #include "internal.h"
@@ -22,8 +22,8 @@ void compute_descriptors(
         const int w = lvl.w;
         const int h = lvl.h;
 
-        const float ca = static_cast<float>(std::cos(static_cast<double>(kp.angle)));
-        const float sa = static_cast<float>(std::sin(static_cast<double>(kp.angle)));
+        const float ca = std::cos(kp.angle);
+        const float sa = std::sin(kp.angle);
         const float cx = kp.lx;
         const float cy = kp.ly;
 
@@ -43,9 +43,7 @@ void compute_descriptors(
                 rx2 = clamp_val(rx2, 0, w - 1);
                 ry2 = clamp_val(ry2, 0, h - 1);
 
-                const uint8_t v1 = img[ry1 * w + rx1];
-                const uint8_t v2 = img[ry2 * w + rx2];
-                if (v1 < v2) {
+                if (img[ry1 * w + rx1] < img[ry2 * w + rx2]) {
                     bits |= (1u << bit);
                 }
             }

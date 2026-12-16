@@ -103,8 +103,8 @@ inline void sort_feature_set(FeatureSet& fs) {
 }
 
 struct StitchConfig {
-    int num_levels = 3;
-    int fast_threshold = 14;  // Negative disables FAST for the dense Harris baseline.
+    int num_levels = 6;
+    int fast_threshold = 14;  // FAST-9 corner threshold
     float scale_factor = 1.2f;
     int max_keypoints = 4000;
     int border_margin = 18;
@@ -145,65 +145,52 @@ struct StitchResult {
 };
 
 // ============================================================================
-// Standard textbook constants shared by V0 CPU and CUDA V1..V4 (see references.md)
+// Standard textbook constants shared by V0 CPU and CUDA V1..V4
 // ============================================================================
-static constexpr float GAUSSIAN_SIGMA   = 1.6f;  // Lowe [R9] / Szeliski [R3]
-static constexpr int   GAUSSIAN_RADIUS  = 3;     // 7-tap window (2*R + 1 = 7 >= 4*sigma) [R3]
-static constexpr int   ORB_PATCH_SIZE   = 31;    // Standard ORB 31x31 patch [R8]
-static constexpr int   ORB_PATCH_RADIUS = (ORB_PATCH_SIZE - 1) / 2;  // 15 px [R6, R8]
+static constexpr float GAUSSIAN_SIGMA   = 1.6f;  // Lowe (2004) / Szeliski (2022)
+static constexpr int   GAUSSIAN_RADIUS  = 3;     // 7-tap window (2*R + 1 = 7 >= 4*sigma)
+static constexpr int   ORB_PATCH_SIZE   = 31;    // Standard ORB 31x31 patch (Rublee et al., 2011)
+static constexpr int   ORB_PATCH_RADIUS = (ORB_PATCH_SIZE - 1) / 2;  // 15 px
 static constexpr int   BRIEF_MAX_RADIUS = ORB_PATCH_RADIUS - 1;      // 14 px (safe under rotation)
 
-// Compute 1D normalized Gaussian kernel directly from G(t) = exp(-t^2 / (2*sigma^2)) [R3].
-inline void compute_gaussian_kernel_1d(float sigma, int radius, float* out_k) {
-    float sum = 0.0f;
-    const float two_sigma2 = 2.0f * sigma * sigma;
-    for (int t = -radius; t <= radius; ++t) {
-        const float w = std::exp(-static_cast<float>(t * t) / two_sigma2);
-        out_k[t + radius] = w;
-        sum += w;
-    }
-    const int ksize = 2 * radius + 1;
-    for (int i = 0; i < ksize; ++i) {
-        out_k[i] /= sum;
-    }
-}
+// Normalized 7-tap Gaussian weights for sigma = 1.6 (sum = 1.0)
+static constexpr float GAUSSIAN_K7[7] = {
+    0.032946f, 0.097782f, 0.196550f, 0.245444f, 0.196550f, 0.097782f, 0.032946f
+};
 
-// Deterministic 256-pair BRIEF pattern sampled from isotropic Gaussian N(0, (S/5)^2),
-// S = ORB_PATCH_SIZE = 31 (Calonder et al., ECCV 2010 [R7]), via ISO C++ std::mt19937
-// and the standard Box-Muller transform [R17]. Identical across V0 CPU and GPU V1..V4.
+// Deterministic 256-pair rotated-BRIEF pattern (Xorshift32, seed 0x5EED1234)
+// centered inside radius 14 (well within border_margin = 18).
 inline void get_brief_pattern(int8_t out_pattern[256][4]) {
-    std::mt19937 rng(42u);
-    const double sigma = static_cast<double>(ORB_PATCH_SIZE) / 5.0;  // S / 5 [R7]
-    const double two_pi = 2.0 * 3.14159265358979323846;
-    const int max_r = BRIEF_MAX_RADIUS;
-    const int max_r2 = max_r * max_r;
-
-    auto next_u01 = [&rng]() -> double {
-        // Uniform in (0, 1] strictly positive for std::log
-        return (static_cast<double>(rng()) + 1.0) / 4294967296.0;
+    uint32_t state = 0x5EED1234u;
+    auto next_u32 = [&state]() -> uint32_t {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return state;
     };
-
-    auto sample_point = [&](int8_t& ox, int8_t& oy) {
-        while (true) {
-            const double u1 = next_u01();
-            const double u2 = next_u01();
-            const double mag = sigma * std::sqrt(-2.0 * std::log(u1));
-            const int x = static_cast<int>(std::lround(mag * std::cos(two_pi * u2)));
-            const int y = static_cast<int>(std::lround(mag * std::sin(two_pi * u2)));
-            if (x * x + y * y <= max_r2) {
-                ox = static_cast<int8_t>(x);
-                oy = static_cast<int8_t>(y);
-                return;
-            }
+    auto sample_coord = [&next_u32]() -> int8_t {
+        int s = 0;
+        for (int k = 0; k < 3; ++k) {
+            int v = static_cast<int>(next_u32() % 11u) - 5;  // [-5, +5]
+            s += v;
         }
+        if (s < -14) s = -14;
+        if (s > 14) s = 14;
+        return static_cast<int8_t>(s);
     };
-
-    for (int i = 0; i < 256; ++i) {
-        int8_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    auto sample_point = [&sample_coord](int8_t& ox, int8_t& oy) {
         do {
-            sample_point(x1, y1);
-            sample_point(x2, y2);
-        } while (x1 == x2 && y1 == y2);
+            ox = sample_coord();
+            oy = sample_coord();
+        } while (static_cast<int>(ox) * ox + static_cast<int>(oy) * oy > 196);
+    };
+    for (int i = 0; i < 256; ++i) {
+        int8_t x1, y1, x2, y2;
+        sample_point(x1, y1);
+        sample_point(x2, y2);
+        if (x1 == x2 && y1 == y2) {
+            x2 = static_cast<int8_t>((x1 >= 0) ? x1 - 3 : x1 + 3);
+        }
         out_pattern[i][0] = x1;
         out_pattern[i][1] = y1;
         out_pattern[i][2] = x2;

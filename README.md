@@ -2,7 +2,7 @@
 
 **Group 12:** Trần Danh Thiện (`23127120`), Thiều Quang Vinh (`23127143`)  
 **Dataset:** [Group12_Dataset](https://drive.google.com/file/d/1-l7cP-h0C1InRZH8OG9RyjPxz5yThUii/view?usp=sharing)  
-**Presentation Video (YouTube Unlisted):** `<INSERT_YOUTUBE_UNLISTED_LINK>`
+**Presentation Video:** [Video](https://tinyurl.com/23127143120)
 
 ---
 
@@ -18,11 +18,10 @@
 
 ---
 
-> **Stages 1–3 (branch `s123-v0-v4-t4`).** Every version runs the midterm V0 front-end
-> (6-level pyramid, FAST-9 + Harris, 8×5 grid Top-K, rotated BRIEF 256) from `src/vfront/`:
-> `midterm_cpu.h` is V0, `front.cu` holds the CUDA V1–V4 front-ends (V1 basic, V2 grid size,
-> V3 divergence, V4 fused Stage 1). `--version N` runs front VN + back VN; `--levels` and
-> `--detector` no longer change Stages 1–3. Measurements: `Group12_Kich_ban_V0_V3_T4.md`.
+> **Architecture (`V0`–`V4`).** All five versions share the same 6-level pyramid (`1.2×`),
+> FAST-9 (`t = 14`) + Harris `5×5`, `8×5` grid Top-K (`4000` keypoints), and `256`-bit rBRIEF
+> algorithm (`src/v0/` CPU baseline; `src/v1/`–`src/v4/` cumulative CUDA optimizations, with shared
+> device primitives in `src/helper/`). `--version N` runs all six stages of version `VN`.
 
 > **Final report notebook:** `Group12_Final_Report_T4.ipynb` (structure of Section 5.2 of the
 > assignment; all outputs saved from a Run-all on Colab Tesla T4). It clones this repository,
@@ -35,12 +34,12 @@ All versions (`V0`–`V4`) compile into one binary (`./stitch`):
 ```bash
 # Google Colab (Tesla T4, sm_75)
 nvcc -O3 -std=c++17 -arch=sm_75 -Isrc \
-  src/main.cu src/v0/*.cpp src/v1/*.cu src/v2/*.cu src/v3/*.cu src/v4/*.cu src/vfront/*.cu src/test/*.cu \
+  src/main.cu src/v0/*.cpp src/v1/*.cu src/v2/*.cu src/v3/*.cu src/v4/*.cu src/test/*.cu \
   -o stitch
 
 # Local GPU (replace sm_86 with your GPU's compute capability, e.g., sm_75 / sm_86 / sm_89)
 nvcc -O3 -std=c++17 -arch=sm_86 -Isrc \
-  src/main.cu src/v0/*.cpp src/v1/*.cu src/v2/*.cu src/v3/*.cu src/v4/*.cu src/vfront/*.cu src/test/*.cu \
+  src/main.cu src/v0/*.cpp src/v1/*.cu src/v2/*.cu src/v3/*.cu src/v4/*.cu src/test/*.cu \
   -o stitch
 ```
 

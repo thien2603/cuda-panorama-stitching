@@ -1,7 +1,7 @@
 /**
  * @file v0/stage1_preproc.cpp
- * @brief V0 Stage 1 (CPU): ITU-R BT.601 grayscale [R1], separable 7x7 Gaussian blur [R3],
- *        and multi-scale bilinear image pyramid [R2, R3, R8].
+ * @brief V0 Stage 1 (CPU): ITU-R BT.601 integer grayscale, separable 7-tap Gaussian blur,
+ *        and 6-level bilinear image pyramid (scale factor 1.2x).
  */
 
 #include "internal.h"
@@ -17,20 +17,15 @@ void rgb_to_gray(const ImageRGB& src, std::vector<uint8_t>& gray) {
     gray.resize(static_cast<size_t>(n));
     const uint8_t* p = src.data.data();
     for (int i = 0; i < n; ++i) {
-        // ITU-R BT.601 luma formula [R1]: Y = 0.299 R + 0.587 G + 0.114 B
-        const float r = static_cast<float>(p[3 * i + 0]);
-        const float g = static_cast<float>(p[3 * i + 1]);
-        const float b = static_cast<float>(p[3 * i + 2]);
-        const int y = static_cast<int>(0.299f * r + 0.587f * g + 0.114f * b + 0.5f);
-        gray[i] = static_cast<uint8_t>(clamp_val(y, 0, 255));
+        const int r = p[3 * i + 0];
+        const int g = p[3 * i + 1];
+        const int b = p[3 * i + 2];
+        gray[i] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b + 128) >> 8);
     }
 }
 
 void gaussian_blur_7x7_separable(
     const uint8_t* src, uint8_t* dst, int w, int h, std::vector<float>& tmp) {
-    // 1D normalized Gaussian kernel computed directly from G(t) = exp(-t^2 / (2*sigma^2)) [R3]
-    float k[2 * GAUSSIAN_RADIUS + 1];
-    compute_gaussian_kernel_1d(GAUSSIAN_SIGMA, GAUSSIAN_RADIUS, k);
     tmp.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
 
     // Horizontal pass
@@ -41,7 +36,7 @@ void gaussian_blur_7x7_separable(
             float acc = 0.0f;
             for (int t = -GAUSSIAN_RADIUS; t <= GAUSSIAN_RADIUS; ++t) {
                 const int xx = clamp_val(x + t, 0, w - 1);
-                acc += k[t + GAUSSIAN_RADIUS] * static_cast<float>(row[xx]);
+                acc += GAUSSIAN_K7[t + GAUSSIAN_RADIUS] * static_cast<float>(row[xx]);
             }
             out_row[x] = acc;
         }
@@ -54,7 +49,7 @@ void gaussian_blur_7x7_separable(
             float acc = 0.0f;
             for (int t = -GAUSSIAN_RADIUS; t <= GAUSSIAN_RADIUS; ++t) {
                 const int yy = clamp_val(y + t, 0, h - 1);
-                acc += k[t + GAUSSIAN_RADIUS] * tmp[yy * w + x];
+                acc += GAUSSIAN_K7[t + GAUSSIAN_RADIUS] * tmp[yy * w + x];
             }
             const int iv = static_cast<int>(acc + 0.5f);
             out_row[x] = static_cast<uint8_t>(clamp_val(iv, 0, 255));
